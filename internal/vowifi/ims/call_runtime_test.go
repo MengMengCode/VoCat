@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -376,5 +377,84 @@ func TestRejectedInviteACKUsesOriginalTransaction(t *testing.T) {
 		if !strings.Contains(ack, expected) {
 			t.Fatalf("rejected INVITE ACK omitted %q:\n%s", expected, ack)
 		}
+	}
+}
+
+func TestIncomingCallMirrorsRecordRouteAndHandles100relAndQoS(t *testing.T) {
+	client, peer := net.Pipe()
+	defer client.Close()
+	defer peer.Close()
+	session := &Session{
+		fromTag: "local-tag", calls: make(map[string]*imsCall), conn: client,
+		identity: identitySet{user: "subscriber"}, transport: "tcp",
+	}
+	sdp := strings.Join([]string{
+		"v=0",
+		"o=- 1 1 IN IP4 127.0.0.1",
+		"s=-",
+		"c=IN IP4 127.0.0.1",
+		"t=0 0",
+		"m=audio 40000 RTP/AVP 0",
+		"a=rtpmap:0 PCMU/8000",
+		"a=curr:qos local none",
+		"a=des:qos mandatory local sendrecv",
+		"",
+	}, "\r\n")
+	raw := strings.Join([]string{
+		"INVITE sip:subscriber@example.test SIP/2.0",
+		"Via: SIP/2.0/TCP 192.0.2.10:5060;branch=z9hG4bK-ims-in",
+		"Record-Route: <sip:pcscf.example.test;lr>",
+		"Record-Route: <sip:scscf.example.test;lr>",
+		"Require: 100rel",
+		"From: <tel:+12135550199>;tag=remote-1",
+		"To: <sip:subscriber@example.test>",
+		"Call-ID: incoming-rr-call@example.test",
+		"CSeq: 1 INVITE",
+		"Content-Type: application/sdp",
+		"Content-Length: " + strings.TrimSpace(string(rune('0'))),
+	}, "\r\n")
+	_ = raw
+	inviteMsg := "INVITE sip:subscriber@example.test SIP/2.0\r\n" +
+		"Via: SIP/2.0/TCP 192.0.2.10:5060;branch=z9hG4bK-ims-in\r\n" +
+		"Record-Route: <sip:pcscf.example.test;lr>\r\n" +
+		"Record-Route: <sip:scscf.example.test;lr>\r\n" +
+		"Require: 100rel\r\n" +
+		"From: <tel:+12135550199>;tag=remote-1\r\n" +
+		"To: <sip:subscriber@example.test>\r\n" +
+		"Call-ID: incoming-rr-call@example.test\r\n" +
+		"CSeq: 1 INVITE\r\n" +
+		"Content-Type: application/sdp\r\n" +
+		"Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp
+	packet, err := parseSIPPacket([]byte(inviteMsg))
+	if err != nil || packet.Request == nil {
+		t.Fatalf("parse INVITE: %v", err)
+	}
+	var responses [][]byte
+	session.handleSIPRequest(packet.Request, func(response []byte) error {
+		responses = append(responses, append([]byte(nil), response...))
+		return nil
+	})
+	if len(responses) != 1 {
+		t.Fatalf("expected 1 ringing response, got %d", len(responses))
+	}
+	r180 := string(responses[0])
+	if !strings.Contains(r180, "Record-Route: <sip:pcscf.example.test;lr>") ||
+		!strings.Contains(r180, "Record-Route: <sip:scscf.example.test;lr>") ||
+		!strings.Contains(r180, "Require: 100rel") ||
+		!strings.Contains(r180, "RSeq: 1") {
+		t.Fatalf("180 missing Record-Route or 100rel headers: %s", r180)
+	}
+	answered, err := session.AnswerCall(context.Background(), "incoming-rr-call@example.test")
+	if err != nil {
+		t.Fatalf("AnswerCall: %v", err)
+	}
+	if answered.State != "active" || !answered.MediaReady || len(responses) != 2 {
+		t.Fatalf("answered = %#v, responses = %d", answered, len(responses))
+	}
+	r200 := string(responses[1])
+	if !strings.Contains(r200, "Record-Route: <sip:pcscf.example.test;lr>") ||
+		!strings.Contains(r200, "Record-Route: <sip:scscf.example.test;lr>") ||
+		!strings.Contains(r200, "a=curr:qos local sendrecv") {
+		t.Fatalf("200 OK missing Record-Route or QoS answer: %s", r200)
 	}
 }

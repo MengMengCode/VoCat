@@ -250,6 +250,10 @@ type VoWiFiCallMediaController interface {
 	CallMedia(context.Context, string, string) (vowifi.CallMedia, error)
 }
 
+type VoWiFiCallDTMFController interface {
+	SendDTMF(context.Context, string, string, string) error
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }

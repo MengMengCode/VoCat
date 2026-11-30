@@ -22,16 +22,20 @@ const (
 type rtpMedia struct {
 	conn *net.UDPConn
 
-	mu          sync.RWMutex
-	remote      *net.UDPAddr
-	codec       string
-	payloadType byte
+	mu              sync.RWMutex
+	remote          *net.UDPAddr
+	codec           string
+	payloadType     byte
+	dtmfPayloadType byte
+	remoteHasQoS    bool
 
-	writeMu   sync.Mutex
-	pending   []int16
-	sequence  uint16
-	timestamp uint32
-	ssrc      uint32
+	writeMu       sync.Mutex
+	pending       []int16
+	sequence      uint16
+	timestamp     uint32
+	ssrc          uint32
+	lastWrite     time.Time
+	keepaliveOnce sync.Once
 
 	downlink chan []int16
 	closed   chan struct{}
@@ -70,14 +74,46 @@ func (media *rtpMedia) ready() bool {
 	return media.remote != nil && media.codec != ""
 }
 
+func (media *rtpMedia) remoteIP() net.IP {
+	media.mu.RLock()
+	defer media.mu.RUnlock()
+	if media.remote == nil || media.remote.IP == nil {
+		return nil
+	}
+	return append(net.IP(nil), media.remote.IP...)
+}
+
+// ensureKeepalive sends an immediate silent RTP frame to latch symmetric RTP
+// on the carrier media gateway and sends periodic comfort silence whenever no
+// browser uplink audio has been written for >450ms (e.g. muted / listen-only).
+func (media *rtpMedia) ensureKeepalive() {
+	media.keepaliveOnce.Do(func() {
+		silence := make([]int16, rtpPacketSamples)
+		_ = media.WritePCM(silence)
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-media.closed:
+					return
+				case <-ticker.C:
+					media.writeMu.Lock()
+					idle := time.Since(media.lastWrite) >= 450*time.Millisecond
+					media.writeMu.Unlock()
+					if idle {
+						_ = media.WritePCM(silence)
+					}
+				}
+			}
+		}()
+	})
+}
+
 func (media *rtpMedia) offerSDP(local net.IP) []byte {
-	return media.buildSDP(local, "8 0 104 102 100", []string{
+	return media.buildSDP(local, "8 0 100", []string{
 		"a=rtpmap:8 PCMA/8000",
 		"a=rtpmap:0 PCMU/8000",
-		"a=rtpmap:104 AMR-WB/16000",
-		"a=fmtp:104 mode-change-capability=2;max-red=220",
-		"a=rtpmap:102 AMR/8000",
-		"a=fmtp:102 mode-change-capability=2;max-red=220",
 		"a=rtpmap:100 telephone-event/8000",
 		"a=fmtp:100 0-15",
 	})
@@ -85,7 +121,7 @@ func (media *rtpMedia) offerSDP(local net.IP) []byte {
 
 func (media *rtpMedia) answerSDP(local net.IP) []byte {
 	media.mu.RLock()
-	codec, payload := media.codec, media.payloadType
+	codec, payload, dtmfPT, hasQoS := media.codec, media.payloadType, media.dtmfPayloadType, media.remoteHasQoS
 	media.mu.RUnlock()
 	if codec == "" {
 		return media.offerSDP(local)
@@ -94,9 +130,26 @@ func (media *rtpMedia) answerSDP(local net.IP) []byte {
 	if codec == "AMR-WB" {
 		rate = 16000
 	}
-	return media.buildSDP(local, strconv.Itoa(int(payload)), []string{
+	formats := strconv.Itoa(int(payload))
+	attrs := []string{
 		fmt.Sprintf("a=rtpmap:%d %s/%d", payload, codec, rate),
-	})
+	}
+	if dtmfPT > 0 {
+		formats += " " + strconv.Itoa(int(dtmfPT))
+		attrs = append(attrs,
+			fmt.Sprintf("a=rtpmap:%d telephone-event/8000", dtmfPT),
+			fmt.Sprintf("a=fmtp:%d 0-15", dtmfPT),
+		)
+	}
+	if hasQoS {
+		attrs = append(attrs,
+			"a=curr:qos local sendrecv",
+			"a=curr:qos remote sendrecv",
+			"a=des:qos mandatory local sendrecv",
+			"a=des:qos optional remote sendrecv",
+		)
+	}
+	return media.buildSDP(local, formats, attrs)
 }
 
 func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []string) []byte {
@@ -147,6 +200,9 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 	}
 	var codec string
 	var payload byte
+	var fallbackCodec string
+	var fallbackPayload byte
+	var dtmfPT byte
 	for _, value := range formats {
 		parsed, parseErr := strconv.Atoi(value)
 		if parseErr != nil || parsed < 0 || parsed > 127 {
@@ -160,15 +216,29 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 			case 8:
 				name = "PCMA"
 			case 100:
-				continue
+				name = "TELEPHONE-EVENT"
 			default:
 				name = fmt.Sprintf("PAYLOAD-%d", parsed)
 			}
 		}
-		if name != "TELEPHONE-EVENT" {
-			codec, payload = name, byte(parsed)
-			break
+		if name == "TELEPHONE-EVENT" {
+			if dtmfPT == 0 {
+				dtmfPT = byte(parsed)
+			}
+			continue
 		}
+		if name == "PCMA" || name == "PCMU" {
+			if codec == "" {
+				codec, payload = name, byte(parsed)
+			}
+			continue
+		}
+		if fallbackCodec == "" {
+			fallbackCodec, fallbackPayload = name, byte(parsed)
+		}
+	}
+	if codec == "" {
+		codec, payload = fallbackCodec, fallbackPayload
 	}
 	if codec == "" && len(formats) > 0 {
 		if parsed, parseErr := strconv.Atoi(formats[0]); parseErr == nil && parsed >= 0 && parsed <= 127 {
@@ -182,6 +252,8 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 	media.remote = &net.UDPAddr{IP: address, Port: port}
 	media.codec = codec
 	media.payloadType = payload
+	media.dtmfPayloadType = dtmfPT
+	media.remoteHasQoS = strings.Contains(strings.ToLower(string(body)), "a=des:qos")
 	media.mu.Unlock()
 	return nil
 }
@@ -276,7 +348,87 @@ func (media *rtpMedia) WritePCM(samples []int16) error {
 		media.pending = media.pending[rtpPacketSamples:]
 		media.sequence++
 		media.timestamp += rtpPacketSamples
+		media.lastWrite = time.Now()
 	}
+	return nil
+}
+
+func dtmfEventCode(digit rune) (byte, bool) {
+	switch {
+	case digit >= '0' && digit <= '9':
+		return byte(digit - '0'), true
+	case digit == '*':
+		return 10, true
+	case digit == '#':
+		return 11, true
+	case digit >= 'A' && digit <= 'D':
+		return byte(12 + (digit - 'A')), true
+	case digit >= 'a' && digit <= 'd':
+		return byte(12 + (digit - 'a')), true
+	default:
+		return 0, false
+	}
+}
+
+// SendDTMF transmits one RFC 4733 telephone-event digit over the active RTP stream.
+func (media *rtpMedia) SendDTMF(digit rune) error {
+	eventCode, ok := dtmfEventCode(digit)
+	if !ok {
+		return fmt.Errorf("ims: unsupported DTMF digit %q", digit)
+	}
+	media.mu.RLock()
+	var remote *net.UDPAddr
+	if media.remote != nil {
+		copyAddr := *media.remote
+		remote = &copyAddr
+	}
+	dtmfPT := media.dtmfPayloadType
+	media.mu.RUnlock()
+	if remote == nil {
+		return errors.New("ims: RTP media is not negotiated")
+	}
+	if dtmfPT == 0 {
+		dtmfPT = 100
+	}
+
+	media.writeMu.Lock()
+	defer media.writeMu.Unlock()
+
+	eventTimestamp := media.timestamp
+	steps := []struct {
+		marker   bool
+		end      bool
+		duration uint16
+	}{
+		{marker: true, end: false, duration: 160},
+		{marker: false, end: false, duration: 320},
+		{marker: false, end: false, duration: 480},
+		{marker: false, end: true, duration: 640},
+		{marker: false, end: true, duration: 640},
+		{marker: false, end: true, duration: 640},
+	}
+	for _, step := range steps {
+		packet := make([]byte, 16)
+		packet[0] = 0x80
+		packet[1] = dtmfPT & 0x7f
+		if step.marker {
+			packet[1] |= 0x80
+		}
+		binary.BigEndian.PutUint16(packet[2:4], media.sequence)
+		binary.BigEndian.PutUint32(packet[4:8], eventTimestamp)
+		binary.BigEndian.PutUint32(packet[8:12], media.ssrc)
+		packet[12] = eventCode
+		packet[13] = 10 // volume -10 dBm0
+		if step.end {
+			packet[13] |= 0x80
+		}
+		binary.BigEndian.PutUint16(packet[14:16], step.duration)
+		if _, err := media.conn.WriteToUDP(packet, remote); err != nil {
+			return fmt.Errorf("ims: send DTMF RTP: %w", err)
+		}
+		media.sequence++
+	}
+	media.timestamp += 640
 	return nil
 }
 

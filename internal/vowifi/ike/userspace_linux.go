@@ -66,6 +66,8 @@ type linuxUserspaceHandle struct {
 	failures      chan error
 	cleanup       []ipCleanupCommand
 	firewallRules []openWrtFirewallRule
+	mediaMu       sync.Mutex
+	mediaPeers    map[string]int
 }
 
 type ipCleanupCommand struct {
@@ -605,6 +607,94 @@ func containsAdjacentFields(fields []string, first string, second string) bool {
 		}
 	}
 	return false
+}
+
+func (handle *linuxUserspaceHandle) AllowMediaPeer(ctx context.Context, peer net.IP) (func(), error) {
+	if peer == nil || peer.IsUnspecified() || peer.IsMulticast() {
+		return func() {}, errors.New("ike: invalid media peer address")
+	}
+	if !ipAllowedBySelectors(peer, handle.config.ResponderSelectors) {
+		return func() {}, fmt.Errorf("ike: media peer %s is outside responder traffic selectors", peer)
+	}
+	for _, existing := range handle.config.PCSCF {
+		if existing != nil && existing.Equal(peer) {
+			return func() {}, nil
+		}
+	}
+	var family string
+	var local net.IP
+	var bits int
+	if v4 := peer.To4(); v4 != nil {
+		peer = v4
+		family = "-4"
+		local = handle.config.InnerLocalIPv4
+		bits = 32
+	} else {
+		family = "-6"
+		local = handle.config.InnerLocalIPv6
+		bits = 128
+	}
+	if local == nil {
+		return func() {}, fmt.Errorf("ike: tunnel has no inner local IP matching media peer %s", peer)
+	}
+	table, _ := userspaceRoutingIdentifiers(handle.config.InboundSPI)
+	tableValue := strconv.FormatUint(uint64(table), 10)
+	hostPrefix := fmt.Sprintf("%s/%d", peer.String(), bits)
+	key := family + ":" + hostPrefix
+
+	handle.mediaMu.Lock()
+	if handle.mediaPeers == nil {
+		handle.mediaPeers = make(map[string]int)
+	}
+	if handle.mediaPeers[key] == 0 {
+		routeArgs := []string{
+			family, "route", "replace",
+			"table", tableValue,
+			hostPrefix,
+			"dev", handle.config.Name,
+			"src", local.String(),
+		}
+		if handle.config.MTUCompatibility {
+			routeMTU := userspaceTunnelCompatIPv4MTU
+			if family == "-6" {
+				routeMTU = userspaceTunnelCompatIPv6MTU
+			}
+			routeArgs = append(routeArgs,
+				"mtu", strconv.Itoa(routeMTU),
+				"advmss", strconv.Itoa(userspaceTunnelCompatAdvMSS),
+			)
+		}
+		if err := handle.run(ctx, "install IMS media peer route", routeArgs...); err != nil {
+			handle.mediaMu.Unlock()
+			return func() {}, err
+		}
+	}
+	handle.mediaPeers[key]++
+	handle.mediaMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			handle.mediaMu.Lock()
+			defer handle.mediaMu.Unlock()
+			if handle.mediaPeers[key] <= 0 {
+				return
+			}
+			handle.mediaPeers[key]--
+			if handle.mediaPeers[key] == 0 {
+				delete(handle.mediaPeers, key)
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = handle.run(cleanCtx, "remove IMS media peer route",
+					family, "route", "del",
+					"table", tableValue,
+					hostPrefix,
+					"dev", handle.config.Name,
+					"src", local.String(),
+				)
+			}
+		})
+	}, nil
 }
 
 func (handle *linuxUserspaceHandle) ipv4PCSCF() []net.IP {

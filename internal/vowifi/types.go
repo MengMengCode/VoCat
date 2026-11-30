@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -399,6 +400,13 @@ type TunnelSession interface {
 	Close(context.Context) error
 }
 
+// TunnelPeerRouter is an optional TunnelSession capability that installs a
+// temporary host route inside the SWu tunnel routing table for a negotiated
+// IMS RTP media endpoint (whose IP commonly differs from P-CSCF).
+type TunnelPeerRouter interface {
+	AllowMediaPeer(context.Context, net.IP) (func(), error)
+}
+
 // RuntimeFailureNotifier is an optional long-lived session capability. A
 // provider sends only terminal failures; normal Close must not send or close
 // the channel. This lets the orchestrator revoke stale readiness evidence.
@@ -469,10 +477,17 @@ type CallMedia interface {
 	WritePCM([]int16) error
 }
 
+
 // CallMediaController is optional so signalling-only IMS implementations stay
 // compatible. Media is only exposed for a specific active call.
 type CallMediaController interface {
 	CallMedia(context.Context, string) (CallMedia, error)
+}
+
+// CallDTMFController is optional so signalling-only IMS implementations stay
+// compatible. It sends RFC 4733 telephone-event digits on an active call.
+type CallDTMFController interface {
+	SendDTMF(context.Context, string, string) error
 }
 
 // PhoneStore persists a number only after it was explicitly associated by IMS.

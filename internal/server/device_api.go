@@ -782,6 +782,16 @@ func (s *Server) handleDevicePath(
 			return true
 		}
 		return s.handleCallAction(w, r, config, physicalID, tail[1])
+	case "calls/dtmf":
+		if !s.requirePhysicalDevice(w, physicalPresent) {
+			return true
+		}
+		return s.handleCallDTMF(w, r, config)
+	case "calls/events":
+		if !s.requirePhysicalDevice(w, physicalPresent) {
+			return true
+		}
+		return s.handleCallEvents(w, r, config)
 	case "calls/media":
 		if !s.requirePhysicalDevice(w, physicalPresent) {
 			return true

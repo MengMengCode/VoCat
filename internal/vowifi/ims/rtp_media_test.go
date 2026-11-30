@@ -3,7 +3,9 @@ package ims
 import (
 	"context"
 	"math"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,5 +53,51 @@ func TestRTPMediaCarriesPCMOverPCMA(t *testing.T) {
 func TestParseAudioSDPRejectsMissingEndpoint(t *testing.T) {
 	if _, _, _, _, err := parseAudioSDP([]byte("v=0\r\nm=audio 0 RTP/AVP 8\r\n")); err == nil {
 		t.Fatal("expected unusable SDP error")
+	}
+}
+
+
+func TestRTPMediaPrefersG711AndSendsRFC4733DTMF(t *testing.T) {
+	local, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatalf("newRTPMedia: %v", err)
+	}
+	defer local.Close()
+
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer peer.Close()
+
+	remoteSDP := fmt.Sprintf(
+		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"+
+			"m=audio %d RTP/AVP 104 0 101\r\n"+
+			"a=rtpmap:104 AMR-WB/16000\r\n"+
+			"a=rtpmap:0 PCMU/8000\r\n"+
+			"a=rtpmap:101 telephone-event/8000\r\n",
+		peer.LocalAddr().(*net.UDPAddr).Port,
+	)
+	if err := local.configureRemote([]byte(remoteSDP)); err != nil {
+		t.Fatalf("configureRemote: %v", err)
+	}
+	if local.Codec() != "PCMU" {
+		t.Fatalf("Codec() = %q, want PCMU", local.Codec())
+	}
+	answer := string(local.answerSDP(net.IPv4(127, 0, 0, 1)))
+	if !strings.Contains(answer, "a=rtpmap:101 telephone-event/8000") {
+		t.Fatalf("answerSDP missing telephone-event: %s", answer)
+	}
+	if err := local.SendDTMF('#'); err != nil {
+		t.Fatalf("SendDTMF: %v", err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	n, _, err := peer.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDP: %v", err)
+	}
+	if n != 16 || buf[1] != (0x80|101) || buf[12] != 11 {
+		t.Fatalf("unexpected first DTMF packet: len=%d pt=0x%x event=%d", n, buf[1], buf[12])
 	}
 }

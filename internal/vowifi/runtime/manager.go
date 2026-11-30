@@ -532,6 +532,19 @@ func (manager *Manager) CallMedia(ctx context.Context, deviceID, id string) (vow
 	return item.orchestrator.CallMedia(ctx, id)
 }
 
+func (manager *Manager) SendDTMF(ctx context.Context, deviceID, id, digits string) error {
+	if err := manager.Ensure(ctx, deviceID); err != nil {
+		return err
+	}
+	manager.mu.Lock()
+	item := manager.entries[deviceID]
+	manager.mu.Unlock()
+	if item == nil {
+		return ErrNotRegistered
+	}
+	return item.orchestrator.SendDTMF(ctx, id, digits)
+}
+
 func (manager *Manager) startOperation(
 	deviceID string,
 	coalesceReconnect bool,

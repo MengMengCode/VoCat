@@ -1085,6 +1085,21 @@ func (session *Session) Evidence() vowifi.TunnelEvidence {
 	return evidence
 }
 
+func (session *Session) AllowMediaPeer(ctx context.Context, peer net.IP) (func(), error) {
+	session.mu.Lock()
+	child := session.child
+	closed := session.closed
+	session.mu.Unlock()
+	if closed || child == nil {
+		return func() {}, nil
+	}
+	router, ok := child.(vowifi.TunnelPeerRouter)
+	if !ok {
+		return func() {}, nil
+	}
+	return router.AllowMediaPeer(ctx, peer)
+}
+
 func (session *Session) Network() NetworkEvidence {
 	session.mu.Lock()
 	defer session.mu.Unlock()
