@@ -9,50 +9,68 @@ import (
 	"time"
 )
 
-var webhookPayloadVariableNames = []string{
-	"event",
-	"title",
-	"message",
-	"text",
-	"timestamp",
-	"time",
-	"content",
-	"number",
-	"caller",
-	"called",
-	"local_phone",
-	"iccid",
-	"recipient",
-	"device_id",
-	"device_name",
-	"device_label",
-	"environment",
-	"task_id",
-	"task_name",
-	"task_type",
-	"status",
-	"output",
-	"error",
+var webhookPayloadVariables = map[string]struct{}{
+	"event":        {},
+	"title":        {},
+	"message":      {},
+	"text":         {},
+	"timestamp":    {},
+	"time":         {},
+	"content":      {},
+	"number":       {},
+	"caller":       {},
+	"called":       {},
+	"local_phone":  {},
+	"iccid":        {},
+	"recipient":    {},
+	"device_id":    {},
+	"device_name":  {},
+	"device_label": {},
+	"environment":  {},
+	"task_id":      {},
+	"task_name":    {},
+	"task_type":    {},
+	"status":       {},
+	"output":       {},
+	"error":        {},
 }
 
-// renderWebhookPayload 将通用 Webhook 的 JSON 模板渲染为合法的非空 JSON 对象。
+// renderWebhookPayload 单遍扫描原始模板并替换为 JSON 编码后的变量值，不二次扫描插入内容。
 func renderWebhookPayload(template string, values map[string]string) ([]byte, error) {
-	for _, name := range webhookPayloadVariableNames {
+	var builder strings.Builder
+	builder.Grow(len(template))
+
+	rest := template
+	for {
+		start := strings.Index(rest, "{{")
+		if start < 0 {
+			builder.WriteString(rest)
+			break
+		}
+		builder.WriteString(rest[:start])
+		afterOpen := rest[start+2:]
+		end := strings.Index(afterOpen, "}}")
+		if end < 0 {
+			return nil, errors.New("webhook.payload_template contains an unsupported variable")
+		}
+		name := afterOpen[:end]
+		if _, ok := webhookPayloadVariables[name]; !ok {
+			return nil, errors.New("webhook.payload_template contains an unsupported variable")
+		}
 		encoded, err := json.Marshal(values[name])
 		if err != nil {
 			return nil, fmt.Errorf("encode webhook template value %q: %w", name, err)
 		}
-		template = strings.ReplaceAll(template, "{{"+name+"}}", string(encoded))
-	}
-	if strings.Contains(template, "{{") {
-		return nil, errors.New("webhook.payload_template contains an unsupported variable")
+		builder.Write(encoded)
+		rest = afterOpen[end+2:]
 	}
 
+	rendered := []byte(builder.String())
 	var payload map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(template), &payload); err != nil || len(payload) == 0 {
+	if err := json.Unmarshal(rendered, &payload); err != nil || len(payload) == 0 {
 		return nil, errors.New("webhook.payload_template must render to a non-empty JSON object")
 	}
-	return []byte(template), nil
+	return rendered, nil
 }
 
 // webhookTestValues 构造测试通知使用的模板变量。

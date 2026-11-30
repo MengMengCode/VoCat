@@ -82,6 +82,33 @@ func TestRenderWebhookPayloadRejectsInvalidTemplates(t *testing.T) {
 	}
 }
 
+func TestRenderWebhookPayloadPreservesLiteralBracesInValues(t *testing.T) {
+	cases := []string{
+		"{{task_name}}",
+		"literal {{ braces",
+		"mixed {{unknown_var}} and {{content}} end",
+	}
+	for _, literal := range cases {
+		payload, err := renderWebhookPayload(
+			`{"body":{{content}},"extra":{{task_name}}}`,
+			map[string]string{
+				"content":   literal,
+				"task_name": "keep-task",
+			},
+		)
+		if err != nil {
+			t.Fatalf("renderWebhookPayload(%q) unexpected error = %v", literal, err)
+		}
+		var decoded map[string]string
+		if err := json.Unmarshal(payload, &decoded); err != nil {
+			t.Fatalf("unmarshal(%q) error = %v, payload = %s", literal, err, payload)
+		}
+		if decoded["body"] != literal || decoded["extra"] != "keep-task" {
+			t.Fatalf("decoded = %#v, want body=%q", decoded, literal)
+		}
+	}
+}
+
 func TestWebhookPayloadBuildersAndValidation(t *testing.T) {
 	now := time.Date(2026, 12, 1, 8, 30, 0, 0, time.UTC)
 
