@@ -19,6 +19,8 @@ const (
 	rtpPacketSamples = 160
 )
 
+var ErrDTMFUnsupported = errors.New("ims: remote SDP did not negotiate telephone-event")
+
 type rtpMedia struct {
 	conn *net.UDPConn
 
@@ -388,12 +390,20 @@ func (media *rtpMedia) SendDTMF(digit rune) error {
 		return errors.New("ims: RTP media is not negotiated")
 	}
 	if dtmfPT == 0 {
-		dtmfPT = 100
+		return ErrDTMFUnsupported
 	}
 
 	media.writeMu.Lock()
 	defer media.writeMu.Unlock()
 
+	now := time.Now()
+	if !media.lastWrite.IsZero() {
+		if elapsed := now.Sub(media.lastWrite); elapsed > 0 {
+			if gapSamples := uint32(elapsed.Nanoseconds() * rtpClockRate / int64(time.Second)); gapSamples > 0 {
+				media.timestamp += gapSamples
+			}
+		}
+	}
 	eventTimestamp := media.timestamp
 	steps := []struct {
 		marker   bool
@@ -429,6 +439,7 @@ func (media *rtpMedia) SendDTMF(digit rune) error {
 		media.sequence++
 	}
 	media.timestamp += 640
+	media.lastWrite = time.Now()
 	return nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"vocat/internal/modem"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
+	"vocat/internal/vowifi/ims"
 )
 
 const maxCallDuration = 10 * time.Minute
@@ -361,7 +362,14 @@ func (s *Server) handleCallDTMF(w http.ResponseWriter, r *http.Request, config s
 		return true
 	}
 	if err := dtmfController.SendDTMF(r.Context(), config.ID, callID, digits); err != nil {
-		writeError(w, http.StatusBadGateway, "vowifi_dtmf_failed", err.Error())
+		switch {
+		case errors.Is(err, ims.ErrCallNotFound):
+			writeError(w, http.StatusNotFound, "vowifi_call_not_found", err.Error())
+		case errors.Is(err, ims.ErrCallState), errors.Is(err, ims.ErrDTMFUnsupported):
+			writeError(w, http.StatusConflict, "vowifi_dtmf_unavailable", err.Error())
+		default:
+			writeError(w, http.StatusBadGateway, "vowifi_dtmf_failed", err.Error())
+		}
 		return true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -376,9 +384,12 @@ func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config
 	if !requireMethod(w, r, http.MethodGet) {
 		return true
 	}
+	const callEventsWriteTimeout = 10 * time.Second
 	controller := http.NewResponseController(w)
-	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
-		s.logger.Debug("call events write deadline is controlled by the HTTP server", "error", err)
+	setWriteDeadline := func() {
+		if err := controller.SetWriteDeadline(time.Now().Add(callEventsWriteTimeout)); err != nil {
+			s.logger.Debug("call events write deadline is controlled by the HTTP server", "error", err)
+		}
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
@@ -405,6 +416,7 @@ func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config
 	}
 
 	sendSnapshot := func(payload []byte) error {
+		setWriteDeadline()
 		if _, err := w.Write([]byte("event: calls\ndata: ")); err != nil {
 			return err
 		}
@@ -432,6 +444,7 @@ func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config
 		case <-r.Context().Done():
 			return true
 		case <-heartbeat.C:
+			setWriteDeadline()
 			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
 				return true
 			}

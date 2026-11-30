@@ -444,9 +444,46 @@ func TestIncomingCallMirrorsRecordRouteAndHandles100relAndQoS(t *testing.T) {
 		!strings.Contains(r180, "RSeq: 1") {
 		t.Fatalf("180 missing Record-Route or 100rel headers: %s", r180)
 	}
-	answered, err := session.AnswerCall(context.Background(), "incoming-rr-call@example.test")
-	if err != nil {
-		t.Fatalf("AnswerCall: %v", err)
+	// RFC 3262: AnswerCall must wait for matching PRACK before sending 200 OK.
+	answerDone := make(chan struct{})
+	var answered vowifi.Call
+	var answerErr error
+	go func() {
+		answered, answerErr = session.AnswerCall(context.Background(), "incoming-rr-call@example.test")
+		close(answerDone)
+	}()
+	select {
+	case <-answerDone:
+		t.Fatalf("AnswerCall returned before matching PRACK arrived")
+	case <-time.After(30 * time.Millisecond):
+	}
+	prackMsg := "PRACK sip:subscriber@example.test SIP/2.0\r\n" +
+		"Via: SIP/2.0/TCP 192.0.2.10:5060;branch=z9hG4bK-prack\r\n" +
+		"From: <tel:+12135550199>;tag=remote-1\r\n" +
+		"To: <sip:subscriber@example.test>;tag=local-tag\r\n" +
+		"Call-ID: incoming-rr-call@example.test\r\n" +
+		"CSeq: 2 PRACK\r\n" +
+		"RAck: 1 1 INVITE\r\n" +
+		"Content-Length: 0\r\n\r\n"
+	prackPkt, err := parseSIPPacket([]byte(prackMsg))
+	if err != nil || prackPkt.Request == nil {
+		t.Fatalf("parse PRACK: %v", err)
+	}
+	var prackResp []byte
+	session.handleSIPRequest(prackPkt.Request, func(response []byte) error {
+		prackResp = append([]byte(nil), response...)
+		return nil
+	})
+	if !strings.HasPrefix(string(prackResp), "SIP/2.0 200 OK") {
+		t.Fatalf("PRACK response = %q", prackResp)
+	}
+	select {
+	case <-answerDone:
+	case <-time.After(time.Second):
+		t.Fatal("AnswerCall did not unblock after matching PRACK")
+	}
+	if answerErr != nil {
+		t.Fatalf("AnswerCall: %v", answerErr)
 	}
 	if answered.State != "active" || !answered.MediaReady || len(responses) != 2 {
 		t.Fatalf("answered = %#v, responses = %d", answered, len(responses))

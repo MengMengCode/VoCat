@@ -680,6 +680,13 @@ func (orchestrator *Orchestrator) CallMedia(ctx context.Context, id string) (Cal
 }
 
 func (orchestrator *Orchestrator) SendDTMF(ctx context.Context, id, digits string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := orchestrator.lockOperation(ctx); err != nil {
+		return err
+	}
+	defer orchestrator.unlockOperation()
 	orchestrator.mu.Lock()
 	resources := orchestrator.resources
 	ready := orchestrator.state.IMSReady

@@ -43,6 +43,8 @@ type imsCall struct {
 	media             *rtpMedia
 	mediaRouteCleanup func()
 	pracked           map[string]bool
+	pendingRSeq       string
+	prackAcked        chan struct{}
 	sessionExpires int
 	sessionCancel  context.CancelFunc
 }
@@ -261,7 +263,10 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 	}
 }
 
-func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, error) {
+func (session *Session) AnswerCall(ctx context.Context, id string) (vowifi.Call, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	session.callMu.Lock()
 	call := session.calls[id]
 	if call == nil {
@@ -269,6 +274,25 @@ func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, e
 		return vowifi.Call{}, ErrCallNotFound
 	}
 	if call.public.Direction != "incoming" || call.public.State != "ringing" || call.invite == nil || call.respond == nil {
+		session.callMu.Unlock()
+		return vowifi.Call{}, ErrCallState
+	}
+	prackWait := call.prackAcked
+	session.callMu.Unlock()
+	if prackWait != nil {
+		select {
+		case <-prackWait:
+		case <-ctx.Done():
+			return vowifi.Call{}, ctx.Err()
+		}
+	}
+	session.callMu.Lock()
+	call = session.calls[id]
+	if call == nil {
+		session.callMu.Unlock()
+		return vowifi.Call{}, ErrCallNotFound
+	}
+	if call.terminated || call.public.Direction != "incoming" || call.public.State != "ringing" || call.invite == nil || call.respond == nil {
 		session.callMu.Unlock()
 		return vowifi.Call{}, ErrCallState
 	}
@@ -448,6 +472,22 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		if err == nil {
 			_ = respond(response)
 		}
+		callID := strings.TrimSpace(request.value("Call-ID"))
+		rackFields := strings.Fields(request.value("RAck"))
+		session.callMu.Lock()
+		if call := session.calls[callID]; call != nil && call.pendingRSeq != "" && call.prackAcked != nil && len(rackFields) >= 3 {
+			inviteCSeq := ""
+			if call.invite != nil {
+				inviteCSeq = strings.TrimSpace(call.invite.value("CSeq"))
+			}
+			rackCSeq := rackFields[1] + " " + rackFields[2]
+			if rackFields[0] == call.pendingRSeq && (inviteCSeq == "" || strings.EqualFold(rackCSeq, inviteCSeq)) {
+				call.pendingRSeq = ""
+				close(call.prackAcked)
+				call.prackAcked = nil
+			}
+		}
+		session.callMu.Unlock()
 		return true
 	case "UPDATE":
 		callID := strings.TrimSpace(request.value("Call-ID"))
@@ -660,6 +700,7 @@ func (session *Session) handleDialogOffer(request *sipRequest, respond func([]by
 			return true
 		}
 		body = call.media.answerSDP(session.localMediaIP())
+		session.ensureCallMediaRoute(call)
 		session.setCallMediaReady(call.callID)
 	}
 	extraHeaders := []string(nil)
@@ -805,6 +846,12 @@ func (session *Session) sendIncoming180(call *imsCall, request *sipRequest, resp
 		extraHeaders = append(extraHeaders, "Require: 100rel", "RSeq: 1")
 		if call != nil && call.media != nil && len(request.Body) > 0 {
 			body = call.media.answerSDP(session.localMediaIP())
+			session.callMu.Lock()
+			if call.pendingRSeq == "" && call.prackAcked == nil {
+				call.pendingRSeq = "1"
+				call.prackAcked = make(chan struct{})
+			}
+			session.callMu.Unlock()
 		}
 	}
 	response, err := buildSIPResponseWithBody(request, 180, session.fromTag, body, extraHeaders...)
@@ -1001,6 +1048,11 @@ func (session *Session) ensureCallMediaRoute(call *imsCall) {
 			}
 		} else {
 			session.callMu.Lock()
+			if call.public.EndedAt != nil {
+				session.callMu.Unlock()
+				cleanup()
+				return
+			}
 			prev := call.mediaRouteCleanup
 			call.mediaRouteCleanup = cleanup
 			session.callMu.Unlock()
@@ -1094,6 +1146,11 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
 		media = call.media
 		routeCleanup = call.mediaRouteCleanup
 		call.mediaRouteCleanup = nil
+		if call.prackAcked != nil {
+			call.pendingRSeq = ""
+			close(call.prackAcked)
+			call.prackAcked = nil
+		}
 		call.public.State = state
 		if code != 0 {
 			call.public.SIPCode = code
