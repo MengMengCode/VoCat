@@ -386,10 +386,14 @@ func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config
 	}
 	const callEventsWriteTimeout = 10 * time.Second
 	controller := http.NewResponseController(w)
-	setWriteDeadline := func() {
-		if err := controller.SetWriteDeadline(time.Now().Add(callEventsWriteTimeout)); err != nil {
-			s.logger.Debug("call events write deadline is controlled by the HTTP server", "error", err)
-		}
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+		s.logger.Debug("call events write deadline is controlled by the HTTP server", "error", err)
+	}
+	withWriteDeadline := func(writeFn func() error) error {
+		_ = controller.SetWriteDeadline(time.Now().Add(callEventsWriteTimeout))
+		err := writeFn()
+		_ = controller.SetWriteDeadline(time.Time{})
+		return err
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
@@ -416,17 +420,18 @@ func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config
 	}
 
 	sendSnapshot := func(payload []byte) error {
-		setWriteDeadline()
-		if _, err := w.Write([]byte("event: calls\ndata: ")); err != nil {
-			return err
-		}
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
-		if _, err := w.Write([]byte("\n\n")); err != nil {
-			return err
-		}
-		return controller.Flush()
+		return withWriteDeadline(func() error {
+			if _, err := w.Write([]byte("event: calls\ndata: ")); err != nil {
+				return err
+			}
+			if _, err := w.Write(payload); err != nil {
+				return err
+			}
+			if _, err := w.Write([]byte("\n\n")); err != nil {
+				return err
+			}
+			return controller.Flush()
+		})
 	}
 
 	last := snapshotPayload()
@@ -444,11 +449,12 @@ func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config
 		case <-r.Context().Done():
 			return true
 		case <-heartbeat.C:
-			setWriteDeadline()
-			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
-				return true
-			}
-			if err := controller.Flush(); err != nil {
+			if err := withWriteDeadline(func() error {
+				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+					return err
+				}
+				return controller.Flush()
+			}); err != nil {
 				return true
 			}
 		case <-ticker.C:
