@@ -64,7 +64,7 @@ var notificationFields = map[string]map[string]string{
 	},
 	"webhook": {
 		"urls": "strings", "secret": "string", "timeout_ms": "integer",
-		"retry_max": "integer", "text_template": "string", "headers": "string_map",
+		"retry_max": "integer", "text_template": "string", "payload_template": "string", "headers": "string_map",
 	},
 	"bark": {
 		"urls": "strings", "group": "string", "icon": "string", "level": "string",
@@ -396,7 +396,7 @@ func validateNotificationField(
 			return fmt.Errorf("%s must be a string", field)
 		}
 		limit := 4096
-		if name == "text_template" {
+		if name == "text_template" || (channel == "webhook" && name == "payload_template") {
 			limit = 32768
 		}
 		if channel == "lark" && name == "payload_template" {
@@ -439,6 +439,11 @@ func validateNotificationField(
 		}
 		if channel == "lark" && name == "payload_template" && value != "" {
 			if _, err := renderLarkPayload(value, larkTestValues(time.Unix(0, 0))); err != nil {
+				return fmt.Errorf("%s is not a valid JSON template: %w", field, err)
+			}
+		}
+		if channel == "webhook" && name == "payload_template" && strings.TrimSpace(value) != "" {
+			if _, err := renderWebhookPayload(value, webhookTestValues(time.Unix(0, 0))); err != nil {
 				return fmt.Errorf("%s is not a valid JSON template: %w", field, err)
 			}
 		}
@@ -778,6 +783,11 @@ func validateNotificationTestConfig(channel string, config map[string]any) error
 		if len(urls) > 8 {
 			return errors.New("webhook test is limited to 8 URLs")
 		}
+		if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+			if _, err := renderWebhookPayload(payloadTemplate, webhookTestValues(time.Unix(0, 0))); err != nil {
+				return fmt.Errorf("webhook.payload_template is not a valid JSON template: %w", err)
+			}
+		}
 	case "bark":
 		urls := configStrings(config, "urls")
 		if len(urls) == 0 {
@@ -832,11 +842,19 @@ func sendWebhookNotificationTest(ctx context.Context, config map[string]any) err
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"event":     "test",
-		"message":   "vocat notification test",
-		"timestamp": time.Now().UTC().Format(time.RFC3339),
-	})
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		payload, err = renderWebhookPayload(payloadTemplate, webhookTestValues(time.Now()))
+		if err != nil {
+			return err
+		}
+	} else {
+		payload, _ = json.Marshal(map[string]any{
+			"event":     "test",
+			"message":   "vocat notification test",
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 	for _, destination := range configStrings(config, "urls") {
 		parsed, err := validateOutboundURL(ctx, destination, false)
 		if err != nil {
