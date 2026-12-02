@@ -113,7 +113,7 @@ func wecomTestValues(now time.Time) wecomTemplateValues {
 func wecomSMSValues(message smsNotification) wecomTemplateValues {
 	return wecomTemplateValues{
 		"event":        "sms.received",
-		"title":        "收到新短信",
+		"title":        message.Title(),
 		"message":      message.Text(),
 		"timestamp":    message.Time.UTC().Format(time.RFC3339),
 		"content":      message.Content,

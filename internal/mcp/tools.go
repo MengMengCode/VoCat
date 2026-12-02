@@ -11,6 +11,7 @@ import (
 
 	"vocat/internal/developer"
 	"vocat/internal/device"
+	"vocat/internal/smsdecode"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
 )
@@ -268,7 +269,7 @@ func (s *Server) smsReadThread(ctx context.Context, _ *mcp.CallToolRequest, inpu
 		message := messages[index]
 		view := smsMessageView{
 			Direction: message.Direction,
-			Body:      message.Body,
+			Body:      smsdecode.Preview(message.Body), // as the web inbox shows it: MMS subject, voicemail summary
 			Status:    message.Status,
 		}
 		if !message.Timestamp.IsZero() {
