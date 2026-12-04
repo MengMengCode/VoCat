@@ -211,18 +211,27 @@ func sendCallWebhookNotification(ctx context.Context, config map[string]any, mes
 		return nil
 	}
 	template := configString(config, "text_template")
-	rendered := renderCallWebhookTemplate(template, message)
-	payload, _ := json.Marshal(map[string]any{
-		"event":        "call.received",
-		"message":      rendered,
-		"timestamp":    message.Time.UTC().Format(time.RFC3339),
-		"device_id":    message.DeviceID,
-		"device_name":  message.DeviceName,
-		"device_label": message.DeviceLabel,
-		"caller":       message.Caller,
-		"called":       message.Called,
-		"environment":  message.Environment,
-	})
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		var err error
+		payload, err = renderWebhookPayload(payloadTemplate, webhookCallValues(template, message))
+		if err != nil {
+			return err
+		}
+	} else {
+		rendered := renderCallWebhookTemplate(template, message)
+		payload, _ = json.Marshal(map[string]any{
+			"event":        "call.received",
+			"message":      rendered,
+			"timestamp":    message.Time.UTC().Format(time.RFC3339),
+			"device_id":    message.DeviceID,
+			"device_name":  message.DeviceName,
+			"device_label": message.DeviceLabel,
+			"caller":       message.Caller,
+			"called":       message.Called,
+			"environment":  message.Environment,
+		})
+	}
 	timeout := durationMilliseconds(configInt(config, "timeout_ms"), 5*time.Second)
 	client, err := restrictedHTTPClient(ctx, timeout, "")
 	if err != nil {
