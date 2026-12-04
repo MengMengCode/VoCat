@@ -30,15 +30,26 @@ type Voicemail struct {
 
 // ParseVoicemail reports whether body announces a new voice message.
 func ParseVoicemail(body string) (Voicemail, bool) {
-	fields, ok := vvmSyncFields(body)
+	fields, ok := vvmSyncFields(normalizeVVMBody(body))
 	if !ok || fields["ev"] != "NM" || (fields["t"] != "v" && fields["t"] != "") {
 		return Voicemail{}, false
 	}
 	return Voicemail{Sender: fields["s"], Unread: fields["c"], Length: fields["l"]}, true
 }
 
+// Port-addressed 8-bit SMS bodies are stored as hex. Decode them only here so
+// previews and notifications can recognize VVM while keeping the stored body.
+func normalizeVVMBody(value string) string {
+	if raw, ok := decodeHexPayload(value); ok {
+		text := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(text, vvmSyncPrefix) || strings.HasPrefix(text, vvmStatusPrefix) {
+			return text
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
 func vvmSyncFields(value string) (map[string]string, bool) {
-	value = strings.TrimSpace(value)
 	if !strings.HasPrefix(value, vvmSyncPrefix) {
 		return nil, false
 	}
@@ -55,7 +66,8 @@ func vvmSyncFields(value string) (map[string]string, bool) {
 // STATUS carries the mailbox IMAP user name and password, so its preview
 // names the message and none of its fields.
 func decodeVVMText(value string) (string, bool) {
-	if strings.HasPrefix(strings.TrimSpace(value), vvmStatusPrefix) {
+	value = normalizeVVMBody(value)
+	if strings.HasPrefix(value, vvmStatusPrefix) {
 		return i18n.T("语音信箱服务状态"), true
 	}
 	fields, ok := vvmSyncFields(value)

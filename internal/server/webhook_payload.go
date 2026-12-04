@@ -40,30 +40,42 @@ func renderWebhookPayload(template string, values map[string]string) ([]byte, er
 	var builder strings.Builder
 	builder.Grow(len(template))
 
-	rest := template
-	for {
-		start := strings.Index(rest, "{{")
-		if start < 0 {
-			builder.WriteString(rest)
-			break
+	inString := false
+	literalStart := 0
+	for i := 0; i < len(template); i++ {
+		switch template[i] {
+		case '"':
+			inString = !inString
+		case '\\':
+			if inString && i+1 < len(template) {
+				// JSON 转义保留原样，变量不能作为转义序列的一部分。
+				i++
+				if template[i] == 'u' {
+					i += 4
+				}
+			}
+		case '{':
+			if !strings.HasPrefix(template[i:], "{{") {
+				continue
+			}
+			name, _, closed := strings.Cut(template[i+2:], "}}")
+			if _, ok := webhookPayloadVariables[name]; !closed || !ok {
+				return nil, errors.New("webhook.payload_template contains an unsupported variable")
+			}
+			encoded, err := json.Marshal(values[name])
+			if err != nil {
+				return nil, fmt.Errorf("encode webhook template value %q: %w", name, err)
+			}
+			if inString {
+				encoded = encoded[1 : len(encoded)-1]
+			}
+			builder.WriteString(template[literalStart:i])
+			builder.Write(encoded)
+			i += len(name) + 3
+			literalStart = i + 1
 		}
-		builder.WriteString(rest[:start])
-		afterOpen := rest[start+2:]
-		end := strings.Index(afterOpen, "}}")
-		if end < 0 {
-			return nil, errors.New("webhook.payload_template contains an unsupported variable")
-		}
-		name := afterOpen[:end]
-		if _, ok := webhookPayloadVariables[name]; !ok {
-			return nil, errors.New("webhook.payload_template contains an unsupported variable")
-		}
-		encoded, err := json.Marshal(values[name])
-		if err != nil {
-			return nil, fmt.Errorf("encode webhook template value %q: %w", name, err)
-		}
-		builder.Write(encoded)
-		rest = afterOpen[end+2:]
 	}
+	builder.WriteString(template[literalStart:])
 
 	rendered := []byte(builder.String())
 	var payload map[string]json.RawMessage
@@ -88,14 +100,10 @@ func webhookTestValues(now time.Time) map[string]string {
 
 // webhookSMSValues 构造短信通知使用的模板变量，message 复用 text_template 渲染结果。
 func webhookSMSValues(textTemplate string, message smsNotification) map[string]string {
-	rendered := message.Text()
-	if strings.TrimSpace(textTemplate) != "" {
-		rendered = renderSMSWebhookTemplate(textTemplate, message)
-	}
 	return map[string]string{
 		"event":        "sms.received",
-		"title":        "收到新短信",
-		"message":      rendered,
+		"title":        message.Title(),
+		"message":      renderSMSWebhookTemplate(textTemplate, message),
 		"text":         message.Content,
 		"timestamp":    message.Time.UTC().Format(time.RFC3339),
 		"time":         message.Time.Local().Format("2006-01-02 15:04:05"),

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -40,6 +41,14 @@ func TestRenderSMSWebhookTemplate(t *testing.T) {
 	want := "sms.received|device-1|客厅|EC20|+447386|hello|hello|+85291234567|card-a|+85291234567"
 	if got != want {
 		t.Fatalf("renderSMSWebhookTemplate() = %q, want %q", got, want)
+	}
+	message.Content = "literal {{title}}"
+	if got := renderSMSWebhookTemplate("{{title}}: {{text}}", message); got != "收到新短信: literal {{title}}" {
+		t.Fatalf("renderSMSWebhookTemplate() re-expanded SMS content: %q", got)
+	}
+	call := IncomingCallNotification{DeviceLabel: "{{title}}"}
+	if got := renderCallWebhookTemplate("{{title}}: {{device_label}}", call); got != "收到来电: {{title}}" {
+		t.Fatalf("renderCallWebhookTemplate() = %q", got)
 	}
 }
 
@@ -337,14 +346,43 @@ func TestVoicemailNotificationUsesItsOwnTemplate(t *testing.T) {
 	if wecomSMSValues(message)["title"] != "收到新语音留言" || larkSMSValues(message)["title"] != "收到新语音留言" {
 		t.Errorf("template title is not the voicemail title")
 	}
+	const oldDefault = "收到新短信\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}"
+	newDefault := strings.Replace(oldDefault, "收到新短信", "{{title}}", 1)
+	for _, template := range []string{"", oldDefault, newDefault} {
+		values := webhookSMSValues(template, message)
+		if values["title"] != "收到新语音留言" || values["message"] != wantText {
+			t.Errorf("webhook template %q produced %q, %q", template, values["title"], values["message"])
+		}
+	}
+	if got := renderSMSWebhookTemplate("custom > {{title}} / {{text}}", message); got != "custom > 收到新语音留言 / "+message.Content {
+		t.Errorf("customer-defined webhook template was not preserved: %q", got)
+	}
 	// A mailbox update is not a new message: it stays an ordinary SMS notification.
 	plain := server.newSMSNotification(ctx, store.SMSMessage{DeviceID: "EC20", Peer: "127", Body: "//VVM:SYNC:ev=MBU;c=0", Timestamp: time.Unix(1_700_000_000, 0)})
 	if plain.Voicemail || plain.Title() != "收到新短信" || plain.Number != "127" {
 		t.Errorf("mailbox update notification = %#v", plain)
 	}
+	if old, new := renderSMSWebhookTemplate(oldDefault, plain), renderSMSWebhookTemplate(newDefault, plain); new != old {
+		t.Errorf("stock text template changed for ordinary SMS: %q vs. %q", old, new)
+	}
 	// Any SMS can carry a VVM body: its real sender must stay visible.
 	spoofed := server.newSMSNotification(ctx, store.SMSMessage{DeviceID: "EC20", Peer: "+15555550999", Body: "//VVM:SYNC:ev=NM;c=1;t=v;s=15555550123", Timestamp: time.Unix(1_700_000_000, 0)})
 	if spoofed.Number != "+15555550999" || !strings.Contains(spoofed.TelegramText(), "来自：+15555550999\n") {
 		t.Errorf("spoofed voicemail hides its sender: %q", spoofed.TelegramText())
+	}
+}
+
+func TestSMSNotificationHandlesHexVoicemail(t *testing.T) {
+	server := newSettingsAPITest(t).server
+	message := store.SMSMessage{DeviceID: "EC20", Peer: "127"}
+	message.Body = hex.EncodeToString([]byte("//VVM:SYNC:ev=NM;c=1;t=v;s=15555550123"))
+	sync := server.newSMSNotification(context.Background(), message)
+	if !sync.Voicemail || sync.Caller != "15555550123" || sync.Content == message.Body {
+		t.Errorf("hex SYNC notification = %#v", sync)
+	}
+	message.Body = hex.EncodeToString([]byte("//VVM:STATUS:st=R;u=sample;pw=sample-password"))
+	status := server.newSMSNotification(context.Background(), message)
+	if status.Voicemail || (status.Content != "语音信箱服务状态" && status.Content != "Voicemail service status") {
+		t.Errorf("hex STATUS notification = %#v", status)
 	}
 }

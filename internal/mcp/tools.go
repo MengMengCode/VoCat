@@ -215,7 +215,7 @@ func (s *Server) smsListThreads(ctx context.Context, _ *mcp.CallToolRequest, inp
 		thread := smsThreadSummary{
 			Peer:         contact.Peer,
 			DisplayName:  contact.DisplayName,
-			LastMessage:  contact.LastMessage,
+			LastMessage:  smsdecode.Preview(contact.LastMessage),
 			UnreadCount:  contact.UnreadCount,
 			MessageCount: contact.MessageCount,
 		}

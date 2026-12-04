@@ -29,6 +29,9 @@ func TestDecodeHexDisplayTextAcceptsCapturedPayload(t *testing.T) {
 	if !ok || text != capturedMMSSubject {
 		t.Fatalf("DecodeHexDisplayText = (%q, %v)", text, ok)
 	}
+	if got := Preview(capturedMMSHex); got != capturedMMSSubject {
+		t.Fatalf("Preview = %q, want %q", got, capturedMMSSubject)
+	}
 }
 
 func TestDecodeHexDisplayTextRejectsPlainTextAndShortHex(t *testing.T) {

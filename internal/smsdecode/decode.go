@@ -40,8 +40,8 @@ func DecodeDisplayText(payload []byte) (string, bool) {
 
 // Preview returns a user-visible SMS body. Hexadecimal WAP Push payloads
 // already stored from an older decoder become the notification subject, and
-// Visual Voicemail control messages become a one-line summary; every other
-// body is unchanged.
+// Visual Voicemail control messages in plain text or hexadecimal become a
+// one-line summary; every other body is unchanged.
 func Preview(value string) string {
 	if text, ok := DecodeHexDisplayText(value); ok {
 		return text

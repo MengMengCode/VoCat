@@ -77,6 +77,13 @@ export interface LarkForm {
 	payloadTemplate: string;
 }
 
+export const DEFAULT_WEBHOOK_TEXT_TEMPLATE = `{{title}}
+设备  {{device_label}}
+收信卡  {{recipient}}
+号码  {{number}}
+时间  {{time}}
+内容  {{text}}`;
+
 export const DEFAULT_WECOM_PAYLOAD_TEMPLATE = `{
   "msgtype": "text",
   "text": {
@@ -208,10 +215,7 @@ export function formsFromNotifications(data: Partial<NotificationSettings>): Not
       secret: str(webhook.secret),
       timeoutMs: num(webhook.timeoutMs, 5000),
       retryMax: num(webhook.retryMax, 3),
-      textTemplate:
-        webhook.textTemplate === null || webhook.textTemplate === undefined
-          ? "收到新短信\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}"
-          : String(webhook.textTemplate),
+      textTemplate: String(webhook.textTemplate ?? DEFAULT_WEBHOOK_TEXT_TEMPLATE),
       payloadTemplate: str(webhook.payloadTemplate ?? webhook.payload_template),
       headers: recordToHeaderRows(webhook.headers),
     },

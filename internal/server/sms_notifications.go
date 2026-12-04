@@ -451,13 +451,9 @@ func sendWebhookSMSNotification(ctx context.Context, config map[string]any, mess
 }
 
 func buildSMSWebhookPayload(template string, message smsNotification) []byte {
-	rendered := message.Text()
-	if strings.TrimSpace(template) != "" {
-		rendered = renderSMSWebhookTemplate(template, message)
-	}
 	payload, _ := json.Marshal(map[string]any{
 		"event":        "sms.received",
-		"message":      rendered,
+		"message":      renderSMSWebhookTemplate(template, message),
 		"timestamp":    message.Time.UTC().Format(time.RFC3339),
 		"device_id":    message.DeviceID,
 		"device_name":  message.DeviceName,
@@ -471,25 +467,33 @@ func buildSMSWebhookPayload(template string, message smsNotification) []byte {
 	return payload
 }
 
+const stockSMSWebhookFields = "\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}"
+
 func renderSMSWebhookTemplate(template string, message smsNotification) string {
-	replacements := map[string]string{
-		"{{text}}":         message.Content,
-		"{{content}}":      message.Content,
-		"{{event}}":        "sms.received",
-		"{{timestamp}}":    message.Time.UTC().Format(time.RFC3339),
-		"{{time}}":         message.Time.Local().Format("2006-01-02 15:04:05"),
-		"{{number}}":       message.Number,
-		"{{local_phone}}":  message.LocalPhone,
-		"{{iccid}}":        message.ICCID,
-		"{{recipient}}":    message.Recipient(),
-		"{{device_id}}":    message.DeviceID,
-		"{{device_name}}":  message.DeviceName,
-		"{{device_label}}": message.DeviceLabel,
+	switch strings.TrimSpace(template) {
+	case "":
+		return message.Text()
+	case "收到新短信" + stockSMSWebhookFields, "{{title}}" + stockSMSWebhookFields:
+		// 设置页可能已保存旧版默认模板，语音留言仍使用专用格式。
+		if message.Voicemail {
+			return message.Text()
+		}
 	}
-	for placeholder, value := range replacements {
-		template = strings.ReplaceAll(template, placeholder, value)
-	}
-	return template
+	return strings.NewReplacer(
+		"{{title}}", message.Title(),
+		"{{text}}", message.Content,
+		"{{content}}", message.Content,
+		"{{event}}", "sms.received",
+		"{{timestamp}}", message.Time.UTC().Format(time.RFC3339),
+		"{{time}}", message.Time.Local().Format("2006-01-02 15:04:05"),
+		"{{number}}", message.Number,
+		"{{local_phone}}", message.LocalPhone,
+		"{{iccid}}", message.ICCID,
+		"{{recipient}}", message.Recipient(),
+		"{{device_id}}", message.DeviceID,
+		"{{device_name}}", message.DeviceName,
+		"{{device_label}}", message.DeviceLabel,
+	).Replace(template)
 }
 
 func buildPushplusPayload(token, title, content, topic, channel string) map[string]any {

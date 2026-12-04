@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"vocat/internal/smsdecode"
 )
 
 func TestPrepareSMSSelectsDirectGSM7AndPDUEncodings(t *testing.T) {
@@ -493,6 +495,23 @@ func TestDecodePortAddressed8BitSMSRemainsBinary(t *testing.T) {
 	if message.Text != strings.ToUpper(hex.EncodeToString(payload)) ||
 		message.Encoding != SMSEncoding8BitPDU {
 		t.Fatalf("message = %#v", message)
+	}
+}
+
+func TestDecodePortAddressed8BitVoicemailPreservesBody(t *testing.T) {
+	const body = "//VVM:SYNC:ev=NM;c=1;t=v;s=15555550123;l=30"
+	// 16-bit destination port 1808 and a UTF-8 body in 8-bit user data.
+	data := append([]byte{0x06, 0x05, 0x04, 0x07, 0x10, 0x00, 0x00}, body...)
+	message := SMSMessage{}
+	if err := decodeUserData(data, 0x40, 0x04, len(data), &message); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.ToUpper(hex.EncodeToString([]byte(body))); message.Text != want ||
+		message.Encoding != SMSEncoding8BitPDU {
+		t.Fatalf("decoder did not preserve voicemail user data as hex: %#v", message)
+	}
+	if got, ok := smsdecode.ParseVoicemail(message.Text); !ok || got.Sender != "15555550123" {
+		t.Fatalf("ParseVoicemail = (%+v, %v), want decoded voicemail", got, ok)
 	}
 }
 

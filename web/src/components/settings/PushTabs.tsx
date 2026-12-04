@@ -9,6 +9,7 @@ import { Switch } from "../ui/Switch";
 import type { DeviceListItem } from "../../types";
 import { ChannelHeader, EmptyLine, Field, NotificationDeviceScope, SegmentedTabs, UrlListEditor } from "./controls";
 import {
+  DEFAULT_WEBHOOK_TEXT_TEMPLATE,
   HEADER_NAME_SUGGESTIONS,
   nextHeaderRowId,
   qqBotBindActive,
@@ -294,17 +295,17 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
           hint={
             lang === "zh" ? (
               <>
-                支持占位符：<code>{"{{text}}"}</code>、<code>{"{{event}}"}</code>、<code>{"{{timestamp}}"}</code>、<code>{"{{device_id}}"}</code>、
+                支持占位符：<code>{"{{title}}"}</code>、<code>{"{{text}}"}</code>、<code>{"{{event}}"}</code>、<code>{"{{timestamp}}"}</code>、<code>{"{{device_id}}"}</code>、
                 <code>{"{{device_name}}"}</code>、<code>{"{{device_label}}"}</code>、<code>{"{{number}}"}</code>、<code>{"{{local_phone}}"}</code>、
                 <code>{"{{iccid}}"}</code>、<code>{"{{recipient}}"}</code>、<code>{"{{time}}"}</code>。
-                number 为发送方；local_phone 为本机号码；recipient 为本机号码或 ICCID，无信息时为“未知”。留空则使用标准短信模板。
+                title 为通知标题。number 为发送方，local_phone 为本机号码，recipient 为本机号码或 ICCID，无信息时为“未知”。留空则使用标准通知文本。
               </>
             ) : (
               <>
-                Supported placeholders: <code>{"{{text}}"}</code>, <code>{"{{event}}"}</code>, <code>{"{{timestamp}}"}</code>,{" "}
+                Supported placeholders: <code>{"{{title}}"}</code>, <code>{"{{text}}"}</code>, <code>{"{{event}}"}</code>, <code>{"{{timestamp}}"}</code>,{" "}
                 <code>{"{{device_id}}"}</code>, <code>{"{{device_name}}"}</code>, <code>{"{{device_label}}"}</code>, <code>{"{{number}}"}</code>,{" "}
                 <code>{"{{local_phone}}"}</code>, <code>{"{{iccid}}"}</code>, <code>{"{{recipient}}"}</code>, and <code>{"{{time}}"}</code>.
-                number is the sender; local_phone is the local number; recipient uses the local number, ICCID, or “未知” if unavailable. Leave empty to use the standard SMS template.
+                The title variable is the notification title. For SMS, number is the sender, local_phone is the local number, and recipient uses the local number, ICCID, or “未知” if unavailable. Leave empty to use the standard notification text.
               </>
             )
           }
@@ -314,7 +315,7 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
             onChange={(e) => onChange({ textTemplate: e.target.value })}
             disabled={off}
             rows={2}
-            placeholder={"收到新短信\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}"}
+            placeholder={DEFAULT_WEBHOOK_TEXT_TEMPLATE}
           />
         </Field>
         <Field
@@ -322,7 +323,7 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
           hint={
             lang === "zh" ? (
               <>
-                可选。留空则发送默认 JSON 载荷；填写时按自定义 JSON 对象发送，变量必须作为 JSON 值使用，例如 <code>{"{{message}}"}</code>。
+                可选。留空则发送默认 JSON 请求体。自定义 JSON 对象中，变量可以直接作为值，也可以插入带引号的字符串值中。
                 可用变量：<code>{"{{event}}"}</code>、<code>{"{{title}}"}</code>、<code>{"{{message}}"}</code>、<code>{"{{text}}"}</code>、
                 <code>{"{{timestamp}}"}</code>、<code>{"{{time}}"}</code>、<code>{"{{content}}"}</code>、<code>{"{{number}}"}</code>、
                 <code>{"{{caller}}"}</code>、<code>{"{{called}}"}</code>、<code>{"{{local_phone}}"}</code>、<code>{"{{iccid}}"}</code>、
@@ -332,8 +333,8 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
               </>
             ) : (
               <>
-                Optional. Leave empty to send the default JSON payload; when set, sends a custom JSON object with variables used as JSON values, for example{" "}
-                <code>{"{{message}}"}</code>. Available variables: <code>{"{{event}}"}</code>, <code>{"{{title}}"}</code>, <code>{"{{message}}"}</code>,{" "}
+                Optional. Leave empty to send the default JSON body. In a custom JSON object, use variables as whole values or inside quoted string values.{" "}
+                Available variables: <code>{"{{event}}"}</code>, <code>{"{{title}}"}</code>, <code>{"{{message}}"}</code>,{" "}
                 <code>{"{{text}}"}</code>, <code>{"{{timestamp}}"}</code>, <code>{"{{time}}"}</code>, <code>{"{{content}}"}</code>, <code>{"{{number}}"}</code>,{" "}
                 <code>{"{{caller}}"}</code>, <code>{"{{called}}"}</code>, <code>{"{{local_phone}}"}</code>, <code>{"{{iccid}}"}</code>,{" "}
                 <code>{"{{recipient}}"}</code>, <code>{"{{device_id}}"}</code>, <code>{"{{device_name}}"}</code>, <code>{"{{device_label}}"}</code>,{" "}
@@ -349,7 +350,7 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
             disabled={off}
             rows={6}
             className="font-mono text-xs"
-            placeholder={'{\n  "title": {{title}},\n  "content": {{message}}\n}'}
+            placeholder={'{\n  "title": "{{title}} - {{device_label}}",\n  "content": {{message}}\n}'}
           />
         </Field>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

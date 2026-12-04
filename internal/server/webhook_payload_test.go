@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +12,7 @@ import (
 )
 
 func TestRenderWebhookPayload(t *testing.T) {
-	template := `{"title":{{title}},"content":{{message}},"meta":{"device":{{device_label}},"sender":{{number}},"ts":{{timestamp}}}}`
+	template := `{"title":"VoCat 新短信 - {{device_label}}","content":{{message}},"formatted":"\"\\\u0041{{title}}: {{message}}","meta":{"device":{{device_label}},"sender":{{number}},"ts":{{timestamp}}}}`
 	payload, err := renderWebhookPayload(template, map[string]string{
 		"title":        "新短信 \"告警\"",
 		"message":      "line1\nline2",
@@ -26,9 +25,10 @@ func TestRenderWebhookPayload(t *testing.T) {
 	}
 
 	var decoded struct {
-		Title   string `json:"title"`
-		Content string `json:"content"`
-		Meta    struct {
+		Title     string `json:"title"`
+		Content   string `json:"content"`
+		Formatted string `json:"formatted"`
+		Meta      struct {
 			Device string `json:"device"`
 			Sender string `json:"sender"`
 			TS     string `json:"ts"`
@@ -37,7 +37,8 @@ func TestRenderWebhookPayload(t *testing.T) {
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		t.Fatalf("unmarshal rendered payload: %v", err)
 	}
-	if decoded.Title != "新短信 \"告警\"" || decoded.Content != "line1\nline2" ||
+	if decoded.Title != "VoCat 新短信 - EC20\t客厅" || decoded.Content != "line1\nline2" ||
+		decoded.Formatted != "\"\\A新短信 \"告警\": line1\nline2" ||
 		decoded.Meta.Device != "EC20\t客厅" || decoded.Meta.Sender != "+447785927232" ||
 		decoded.Meta.TS != "2026-12-01T00:00:00Z" {
 		t.Fatalf("decoded = %+v", decoded)
@@ -52,7 +53,7 @@ func TestRenderWebhookPayloadRejectsInvalidTemplates(t *testing.T) {
 	}{
 		{
 			name:     "unsupported variable",
-			template: `{"title":{{unknown_var}}}`,
+			template: `{"title":"prefix {{unknown_var}}"}`,
 			wantErr:  "unsupported variable",
 		},
 		{
@@ -70,11 +71,21 @@ func TestRenderWebhookPayloadRejectsInvalidTemplates(t *testing.T) {
 			template: `{"title":{{message}`,
 			wantErr:  "unsupported variable",
 		},
+		{
+			name:     "placeholder inside escape",
+			template: `{"title":"\{{message}}"}`,
+			wantErr:  "non-empty JSON object",
+		},
+		{
+			name:     "placeholder inside Unicode escape",
+			template: `{"title":"\u{{message}}"}`,
+			wantErr:  "non-empty JSON object",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := renderWebhookPayload(tc.template, webhookTestValues(time.Unix(0, 0)))
+			_, err := renderWebhookPayload(tc.template, map[string]string{"message": "0041"})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
 			}
@@ -90,7 +101,7 @@ func TestRenderWebhookPayloadPreservesLiteralBracesInValues(t *testing.T) {
 	}
 	for _, literal := range cases {
 		payload, err := renderWebhookPayload(
-			`{"body":{{content}},"extra":{{task_name}}}`,
+			`{"body":"prefix {{content}}","extra":{{task_name}}}`,
 			map[string]string{
 				"content":   literal,
 				"task_name": "keep-task",
@@ -103,7 +114,7 @@ func TestRenderWebhookPayloadPreservesLiteralBracesInValues(t *testing.T) {
 		if err := json.Unmarshal(payload, &decoded); err != nil {
 			t.Fatalf("unmarshal(%q) error = %v, payload = %s", literal, err, payload)
 		}
-		if decoded["body"] != literal || decoded["extra"] != "keep-task" {
+		if decoded["body"] != "prefix "+literal || decoded["extra"] != "keep-task" {
 			t.Fatalf("decoded = %#v, want body=%q", decoded, literal)
 		}
 	}
@@ -122,15 +133,6 @@ func TestWebhookPayloadBuildersAndValidation(t *testing.T) {
 		Time:        now,
 		Content:     "Code: 123456",
 	}
-	// 变量必须直接作为 JSON 值使用，不能放在引号内。
-	if _, err := renderWebhookPayload(
-		`{"title":"新短信 - {{device_label}}","content":{{message}}}`,
-		webhookSMSValues("{{number}}: {{text}}", smsMsg),
-	); err == nil {
-		t.Fatal("expected error when template variable is wrapped in quotes")
-	}
-
-	// 验证变量作为 JSON 值时包含中文与引号仍合法。
 	smsPayloadObj, err := renderWebhookPayload(
 		`{"title":{{title}},"content":{{message}},"raw":{{text}},"from":{{number}},"to":{{recipient}}}`,
 		webhookSMSValues("{{number}}: {{text}}", smsMsg),
@@ -206,9 +208,10 @@ func TestWebhookPayloadBuildersAndValidation(t *testing.T) {
 
 func TestWebhookPayloadSettingsValidationAndSendRejection(t *testing.T) {
 	test := newSettingsAPITest(t)
+	const template = `{"title":"VoCat 新短信 - {{device_label}}","content":{{message}}}`
 
 	// 保存合法的 payload_template 应成功，留空也应成功。
-	for _, tpl := range []string{"", `{"title":{{title}},"content":{{message}}}`} {
+	for _, tpl := range []string{"", template} {
 		raw, _ := json.Marshal(map[string]any{
 			"webhook": map[string]any{
 				"enabled":          true,
@@ -238,7 +241,7 @@ func TestWebhookPayloadSettingsValidationAndSendRejection(t *testing.T) {
 	// 测试配置校验应拦截非法模板并放行合法模板。
 	if err := validateNotificationTestConfig("webhook", map[string]any{
 		"urls":             []any{"https://example.com/hook"},
-		"payload_template": `{"title":{{title}},"content":{{message}}}`,
+		"payload_template": template,
 	}); err != nil {
 		t.Fatalf("validateNotificationTestConfig valid template error = %v", err)
 	}
@@ -251,26 +254,19 @@ func TestWebhookPayloadSettingsValidationAndSendRejection(t *testing.T) {
 
 	// 四种发送路径在配置了非法 payload_template 时均应在发包前报错拦截。
 	badConfig := map[string]any{
-		"urls":             []any{"https://example.com/hook"},
+		"urls":             []any{"invalid URL"},
 		"payload_template": `{"title":{{unknown}}}`,
 	}
 	ctx := context.Background()
-	if err := sendWebhookNotificationTest(ctx, badConfig); err == nil {
-		t.Fatal("sendWebhookNotificationTest did not reject invalid payload_template")
+	results := map[string]error{
+		"test": sendWebhookNotificationTest(ctx, badConfig),
+		"sms":  sendWebhookSMSNotification(ctx, badConfig, smsNotification{DeviceID: "dev-1"}),
+		"call": sendCallWebhookNotification(ctx, badConfig, IncomingCallNotification{DeviceID: "dev-1"}),
+		"task": sendAutomaticTaskWebhook(ctx, badConfig, automaticTaskNotification{Task: store.AutomaticTask{DeviceID: "dev-1"}}),
 	}
-	if err := sendWebhookSMSNotification(ctx, badConfig, smsNotification{DeviceID: "dev-1", Content: "hi", Time: time.Now()}); err == nil {
-		t.Fatal("sendWebhookSMSNotification did not reject invalid payload_template")
+	for name, err := range results {
+		if err == nil || !strings.Contains(err.Error(), "unsupported variable") {
+			t.Errorf("%s: error = %v, want template error before validating URL", name, err)
+		}
 	}
-	if err := sendCallWebhookNotification(ctx, badConfig, IncomingCallNotification{DeviceID: "dev-1", Caller: "+123", Time: time.Now()}); err == nil {
-		t.Fatal("sendCallWebhookNotification did not reject invalid payload_template")
-	}
-	if err := sendAutomaticTaskWebhook(ctx, badConfig, automaticTaskNotification{Task: store.AutomaticTask{DeviceID: "dev-1"}, Time: time.Now()}); err == nil {
-		t.Fatal("sendAutomaticTaskWebhook did not reject invalid payload_template")
-	}
-
-	// 验证 HTTP Server 正常情况下可通过标准 httptest 探测。
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
 }

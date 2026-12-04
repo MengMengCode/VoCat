@@ -16,6 +16,7 @@ const {
   buildBarkPayload,
   buildLarkPayload,
   buildNotificationsPayload,
+  buildWebhookPayload,
   defaultNotifyForms,
   formsFromNotifications,
   qqBotBindActive,
@@ -100,23 +101,29 @@ test("includes Lark in the complete notification settings payload", () => {
   });
 });
 
-test("default webhook template identifies the receiving card and preserves custom templates", () => {
+test("default webhook text uses the notification title and retains saved text templates", () => {
+  const legacyDefault = "收到新短信\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}";
   const defaults = formsFromNotifications({});
-  assert.match(defaults.webhook.textTemplate, /收信卡  \{\{recipient\}\}/);
-  assert.equal(defaults.webhook.payloadTemplate, "");
-  assert.match(buildNotificationsPayload(defaults).webhook.textTemplate, /\{\{recipient\}\}/);
-  assert.equal(buildNotificationsPayload(defaults).webhook.payloadTemplate, "");
+  assert.equal(defaults.webhook.textTemplate, legacyDefault.replace("收到新短信", "{{title}}"));
+  assert.equal(buildNotificationsPayload(defaults).webhook.textTemplate, defaults.webhook.textTemplate);
 
-  for (const textTemplate of ["", "legacy {{number}}: {{text}}", "{{local_phone}} / {{iccid}} / {{recipient}}"]) {
+  for (const textTemplate of ["", legacyDefault, "legacy {{number}}: {{text}}", "{{local_phone}} / {{iccid}} / {{recipient}}"]) {
     const forms = formsFromNotifications({ webhook: { textTemplate } });
     assert.equal(forms.webhook.textTemplate, textTemplate);
     assert.equal(buildNotificationsPayload(forms).webhook.textTemplate, textTemplate);
   }
+});
 
-  const payloadTemplate = '{"title":{{title}},"content":{{message}}}';
+test("round-trips a webhook JSON template with string and whole-value placeholders", () => {
+  const defaults = formsFromNotifications({});
+  assert.equal(defaults.webhook.payloadTemplate, "");
+  assert.equal(buildNotificationsPayload(defaults).webhook.payloadTemplate, "");
+
+  const payloadTemplate = '{"title":"VoCat 新短信 - {{device_label}}","content":{{message}}}';
   const custom = formsFromNotifications({ webhook: { payload_template: payloadTemplate } });
   assert.equal(custom.webhook.payloadTemplate, payloadTemplate);
   assert.equal(buildNotificationsPayload(custom).webhook.payloadTemplate, payloadTemplate);
+  assert.equal(buildWebhookPayload(custom.webhook, true).payloadTemplate, payloadTemplate);
 });
 
 test("round-trips MeoW alongside the seven existing channels", () => {

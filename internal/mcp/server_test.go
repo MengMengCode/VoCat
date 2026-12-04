@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -291,7 +292,7 @@ func TestSMSThreadsReadChronologically(t *testing.T) {
 	if err != nil {
 		t.Fatalf("smsListThreads() error = %v", err)
 	}
-	if len(threads.Threads) != 1 || threads.Threads[0].MessageCount != 2 {
+	if len(threads.Threads) != 1 || threads.Threads[0].MessageCount != 2 || threads.Threads[0].LastMessage != "second" {
 		t.Fatalf("threads = %+v", threads.Threads)
 	}
 
@@ -306,6 +307,54 @@ func TestSMSThreadsReadChronologically(t *testing.T) {
 		thread.Messages[0].Body != "first" ||
 		thread.Messages[1].Body != "second" {
 		t.Fatalf("messages not chronological: %+v", thread.Messages)
+	}
+}
+
+func TestSMSThreadViewsRedactVoicemailStatus(t *testing.T) {
+	ctx := context.Background()
+	body := "//VVM:STATUS:st=R;rc=0;u=example;pw=placeholder"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "text", body: body},
+		{name: "hex", body: strings.ToUpper(hex.EncodeToString([]byte(body)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, database := newTestServer(t, &fakeDevices{entries: []device.Device{onlineEntry()}}, nil)
+			const peer = "127"
+			saved, err := database.SaveSMSMessage(ctx, store.SMSMessage{
+				MessageID: "vvm-status",
+				DeviceID:  configuredID,
+				ModemIMEI: testIMEI,
+				Peer:      peer,
+				Direction: "inbound",
+				Body:      tc.body,
+				Source:    "cellular_at",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.Body != tc.body {
+				t.Fatal("saved voicemail status body changed")
+			}
+
+			_, list, err := server.smsListThreads(ctx, nil, deviceIDInput{DeviceID: configuredID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, thread, err := server.smsReadThread(ctx, nil, smsReadThreadInput{DeviceID: configuredID, Peer: peer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const want = "语音信箱服务状态"
+			if len(list.Threads) != 1 || list.Threads[0].LastMessage != want {
+				t.Fatalf("list did not return the voicemail status preview: %+v", list.Threads)
+			}
+			if len(thread.Messages) != 1 || thread.Messages[0].Body != want {
+				t.Fatalf("thread did not return the voicemail status preview: %+v", thread.Messages)
+			}
+		})
 	}
 }
 
