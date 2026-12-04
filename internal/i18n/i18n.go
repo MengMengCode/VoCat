@@ -76,6 +76,17 @@ var zhToEn = map[string]string{
 	"SIM 卡归属地为%s（MCC %s），本服务不向该地区卡片提供数据/短信/VoWiFi": "The SIM's home region is %s (MCC %s); this service does not provide data, SMS, or VoWiFi to cards from that region.",
 	"请先禁用该设备已绑定的导出代理，再关闭漫游数据": "Disable the export proxy bound to this device before turning off roaming data.",
 
+	// ---- SMS previews (visual voicemail control messages) ----
+	"新语音留言":      "New voicemail",
+	"新视频留言":      "New video message",
+	"新传真":        "New fax",
+	"，来自 %s":     " from %s",
+	"（%s 秒）":     " (%s s)",
+	"，共 %s 条未读":  ", %s new",
+	"语音信箱已更新":    "Voicemail mailbox updated",
+	"语音信箱问候语已更新": "Voicemail greeting updated",
+	"语音信箱服务状态":   "Voicemail service status",
+
 	// ---- settings / update ----
 	"未配置受信任的软件更新源；不会从未知地址下载或执行文件。": "No trusted update source is configured; no files will be downloaded or executed from unknown addresses.",
 	"未配置受信任的软件更新源；未执行任何更新。":          "No trusted update source is configured; no update was performed.",

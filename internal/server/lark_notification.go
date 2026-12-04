@@ -174,7 +174,7 @@ func larkTestValues(now time.Time) larkTemplateValues {
 func larkSMSValues(message smsNotification) larkTemplateValues {
 	return larkTemplateValues{
 		"event":        "sms.received",
-		"title":        "收到新短信",
+		"title":        message.Title(),
 		"message":      message.Text(),
 		"timestamp":    message.Time.UTC().Format(time.RFC3339),
 		"content":      message.Content,

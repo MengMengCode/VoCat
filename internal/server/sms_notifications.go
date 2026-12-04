@@ -67,16 +67,43 @@ type smsNotification struct {
 	ICCID       string
 	Time        time.Time
 	Content     string
+	// Voicemail marks a Visual Voicemail new-message notification: the caller,
+	// length and mailbox count replace the content line. Number and Time stay
+	// the SMS sender and arrival time, because any SMS body can claim to be one.
+	Voicemail bool
+	Caller    string // as the body claims it
+	Length    string // seconds; empty when the operator sent none
+	Unread    string
+}
+
+// voicemailLines are the lines that stand in for an SMS content line.
+func (value smsNotification) voicemailLines(separator string) string {
+	lines := []string{"留言人" + separator + value.Caller}
+	if value.Length != "" {
+		lines = append(lines, "时长"+separator+value.Length+" 秒")
+	}
+	return strings.Join(append(lines, "未读"+separator+value.Unread), "\n")
+}
+
+func (value smsNotification) Title() string {
+	if value.Voicemail {
+		return "收到新语音留言"
+	}
+	return "收到新短信"
 }
 
 func (value smsNotification) Text() string {
+	last := "内容  " + value.Content
+	if value.Voicemail {
+		last = value.voicemailLines("  ")
+	}
 	return strings.Join([]string{
-		"收到新短信",
+		value.Title(),
 		"设备  " + value.DeviceLabel,
 		value.recipientLine("  "),
 		"号码  " + value.Number,
 		"时间  " + value.Time.Local().Format("2006-01-02 15:04:05"),
-		"内容  " + value.Content,
+		last,
 	}, "\n")
 }
 
@@ -96,6 +123,11 @@ func (value smsNotification) recipientLine(separator string) string {
 }
 
 func (value smsNotification) TelegramText() string {
+	if value.Voicemail {
+		return fmt.Sprintf("📼 新语音留言\n设备：%s\n%s\n来自：%s\n时间：%s\n%s",
+			value.DeviceLabel, value.recipientLine("："), value.Number,
+			value.Time.Local().Format("2006-01-02 15:04:05"), value.voicemailLines("："))
+	}
 	return fmt.Sprintf("📩 新短信\n设备：%s\n%s\n来自：%s\n时间：%s\n\n%s",
 		value.DeviceLabel, value.recipientLine("："), value.Number,
 		value.Time.Local().Format("2006-01-02 15:04:05"), value.Content)
@@ -309,7 +341,7 @@ func (s *Server) newSMSNotification(ctx context.Context, message store.SMSMessag
 			s.logger.Warn("read SMS notification phone number", "iccid", iccid, "error", err)
 		}
 	}
-	return smsNotification{
+	notification := smsNotification{
 		DeviceID:    deviceID,
 		DeviceName:  name,
 		DeviceLabel: firstNonEmpty(name, deviceID, "--"),
@@ -319,6 +351,13 @@ func (s *Server) newSMSNotification(ctx context.Context, message store.SMSMessag
 		Time:        message.Timestamp,
 		Content:     smsdecode.Preview(message.Body),
 	}
+	if voicemail, ok := smsdecode.ParseVoicemail(message.Body); ok {
+		notification.Voicemail = true
+		notification.Caller = firstNonEmpty(voicemail.Sender, "--")
+		notification.Unread = firstNonEmpty(voicemail.Unread, "--")
+		notification.Length = voicemail.Length
+	}
+	return notification
 }
 
 func (s *Server) logSMSNotificationError(channel string, err error) {
@@ -330,10 +369,10 @@ func (s *Server) logSMSNotificationError(channel string, err error) {
 // sendSMSNotification 按渠道发送短信，MeoW 与其他独立标题渠道复用 DetailText。
 func sendSMSNotification(ctx context.Context, channel string, config map[string]any, message smsNotification) error {
 	if channel == "meow" {
-		return sendMeowNotification(ctx, config, &message.DeviceID, "收到新短信", message.DetailText())
+		return sendMeowNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
 	}
 	if channel == "qqbot" {
-		return sendQQBotNotification(ctx, config, &message.DeviceID, "收到新短信", message.DetailText())
+		return sendQQBotNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
 	}
 	switch channel {
 	case "bark":
@@ -355,7 +394,7 @@ func sendSMSNotification(ctx context.Context, channel string, config map[string]
 
 func sendBarkSMSNotification(ctx context.Context, config map[string]any, message smsNotification) error {
 	return sendBarkNotification(ctx, config, notificationDestinations(config, message.DeviceID),
-		"收到新短信", message.DetailText(), "vocat-sms-notification/1", 6*time.Second)
+		message.Title(), message.DetailText(), "vocat-sms-notification/1", 6*time.Second)
 }
 
 func sendWebhookSMSNotification(ctx context.Context, config map[string]any, message smsNotification) error {
@@ -479,7 +518,7 @@ func sendPushplusSMSNotification(ctx context.Context, config map[string]any, mes
 	}
 	payload := buildPushplusPayload(
 		configString(config, "token"),
-		"收到新短信",
+		message.Title(),
 		message.DetailText(),
 		configString(config, "topic"),
 		configString(config, "channel"),
@@ -589,7 +628,7 @@ func sendEmailSMSNotification(ctx context.Context, config map[string]any, messag
 		writer,
 		from,
 		recipients,
-		"收到新短信 - "+message.DeviceLabel,
+		message.Title()+" - "+message.DeviceLabel,
 		message.Text(),
 	); err != nil {
 		_ = writer.Close()
