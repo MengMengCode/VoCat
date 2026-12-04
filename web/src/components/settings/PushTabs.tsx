@@ -317,6 +317,41 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
             placeholder={"收到新短信\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}"}
           />
         </Field>
+        <Field
+          label={t("JSON 请求体模板")}
+          hint={
+            lang === "zh" ? (
+              <>
+                可选。留空则发送默认 JSON 载荷；填写时按自定义 JSON 对象发送，变量必须作为 JSON 值使用，例如 <code>{"{{message}}"}</code>。
+                可用变量：<code>{"{{event}}"}</code>、<code>{"{{title}}"}</code>、<code>{"{{message}}"}</code>、<code>{"{{text}}"}</code>、
+                <code>{"{{timestamp}}"}</code>、<code>{"{{time}}"}</code>、<code>{"{{content}}"}</code>、<code>{"{{number}}"}</code>、
+                <code>{"{{caller}}"}</code>、<code>{"{{called}}"}</code>、<code>{"{{local_phone}}"}</code>、<code>{"{{iccid}}"}</code>、
+                <code>{"{{recipient}}"}</code>、<code>{"{{device_id}}"}</code>、<code>{"{{device_name}}"}</code>、<code>{"{{device_label}}"}</code>、
+                <code>{"{{environment}}"}</code>、<code>{"{{task_id}}"}</code>、<code>{"{{task_name}}"}</code>、<code>{"{{task_type}}"}</code>、
+                <code>{"{{status}}"}</code>、<code>{"{{output}}"}</code>、<code>{"{{error}}"}</code>。
+              </>
+            ) : (
+              <>
+                Optional. Leave empty to send the default JSON payload; when set, sends a custom JSON object with variables used as JSON values, for example{" "}
+                <code>{"{{message}}"}</code>. Available variables: <code>{"{{event}}"}</code>, <code>{"{{title}}"}</code>, <code>{"{{message}}"}</code>,{" "}
+                <code>{"{{text}}"}</code>, <code>{"{{timestamp}}"}</code>, <code>{"{{time}}"}</code>, <code>{"{{content}}"}</code>, <code>{"{{number}}"}</code>,{" "}
+                <code>{"{{caller}}"}</code>, <code>{"{{called}}"}</code>, <code>{"{{local_phone}}"}</code>, <code>{"{{iccid}}"}</code>,{" "}
+                <code>{"{{recipient}}"}</code>, <code>{"{{device_id}}"}</code>, <code>{"{{device_name}}"}</code>, <code>{"{{device_label}}"}</code>,{" "}
+                <code>{"{{environment}}"}</code>, <code>{"{{task_id}}"}</code>, <code>{"{{task_name}}"}</code>, <code>{"{{task_type}}"}</code>,{" "}
+                <code>{"{{status}}"}</code>, <code>{"{{output}}"}</code>, and <code>{"{{error}}"}</code>.
+              </>
+            )
+          }
+        >
+          <Textarea
+            value={value.payloadTemplate}
+            onChange={(e) => onChange({ payloadTemplate: e.target.value })}
+            disabled={off}
+            rows={6}
+            className="font-mono text-xs"
+            placeholder={'{\n  "title": {{title}},\n  "content": {{message}}\n}'}
+          />
+        </Field>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label={t("请求超时 (ms)")}>
             <Input

@@ -103,13 +103,20 @@ test("includes Lark in the complete notification settings payload", () => {
 test("default webhook template identifies the receiving card and preserves custom templates", () => {
   const defaults = formsFromNotifications({});
   assert.match(defaults.webhook.textTemplate, /收信卡  \{\{recipient\}\}/);
+  assert.equal(defaults.webhook.payloadTemplate, "");
   assert.match(buildNotificationsPayload(defaults).webhook.textTemplate, /\{\{recipient\}\}/);
+  assert.equal(buildNotificationsPayload(defaults).webhook.payloadTemplate, "");
 
   for (const textTemplate of ["", "legacy {{number}}: {{text}}", "{{local_phone}} / {{iccid}} / {{recipient}}"]) {
     const forms = formsFromNotifications({ webhook: { textTemplate } });
     assert.equal(forms.webhook.textTemplate, textTemplate);
     assert.equal(buildNotificationsPayload(forms).webhook.textTemplate, textTemplate);
   }
+
+  const payloadTemplate = '{"title":{{title}},"content":{{message}}}';
+  const custom = formsFromNotifications({ webhook: { payload_template: payloadTemplate } });
+  assert.equal(custom.webhook.payloadTemplate, payloadTemplate);
+  assert.equal(buildNotificationsPayload(custom).webhook.payloadTemplate, payloadTemplate);
 });
 
 test("round-trips MeoW alongside the seven existing channels", () => {

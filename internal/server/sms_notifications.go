@@ -362,7 +362,16 @@ func sendWebhookSMSNotification(ctx context.Context, config map[string]any, mess
 	if !notificationMatchesDevice(configStrings(config, "device_ids"), message.DeviceID) {
 		return nil
 	}
-	payload := buildSMSWebhookPayload(configString(config, "text_template"), message)
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		var err error
+		payload, err = renderWebhookPayload(payloadTemplate, webhookSMSValues(configString(config, "text_template"), message))
+		if err != nil {
+			return err
+		}
+	} else {
+		payload = buildSMSWebhookPayload(configString(config, "text_template"), message)
+	}
 	timeout := durationMilliseconds(configInt(config, "timeout_ms"), 5*time.Second)
 	client, err := restrictedHTTPClient(ctx, timeout, "")
 	if err != nil {

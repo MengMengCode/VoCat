@@ -188,14 +188,23 @@ func sendAutomaticTaskWebhook(ctx context.Context, config map[string]any, messag
 	if !notificationMatchesDevice(configStrings(config, "device_ids"), message.Task.DeviceID) {
 		return nil
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"event": "automatic_task.completed", "message": message.Text,
-		"timestamp": message.Time.UTC().Format(time.RFC3339), "task_id": message.Task.ID,
-		"task_name": message.Task.Name, "device_id": message.Task.DeviceID,
-		"task_type": message.Task.TaskType, "environment": message.Task.Environment,
-		"status": message.Run.Status, "attempts": message.Run.Attempts,
-		"output": message.Run.Output, "error": message.Run.Error,
-	})
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		var err error
+		payload, err = renderWebhookPayload(payloadTemplate, webhookAutomaticTaskValues(message))
+		if err != nil {
+			return err
+		}
+	} else {
+		payload, _ = json.Marshal(map[string]any{
+			"event": "automatic_task.completed", "message": message.Text,
+			"timestamp": message.Time.UTC().Format(time.RFC3339), "task_id": message.Task.ID,
+			"task_name": message.Task.Name, "device_id": message.Task.DeviceID,
+			"task_type": message.Task.TaskType, "environment": message.Task.Environment,
+			"status": message.Run.Status, "attempts": message.Run.Attempts,
+			"output": message.Run.Output, "error": message.Run.Error,
+		})
+	}
 	client, err := restrictedHTTPClient(ctx, durationMilliseconds(configInt(config, "timeout_ms"), 5*time.Second), "")
 	if err != nil {
 		return err

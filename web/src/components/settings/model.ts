@@ -24,6 +24,7 @@ export interface WebhookForm {
   timeoutMs: number;
   retryMax: number;
   textTemplate: string;
+  payloadTemplate: string;
   headers: HeaderRow[];
 }
 
@@ -211,6 +212,7 @@ export function formsFromNotifications(data: Partial<NotificationSettings>): Not
         webhook.textTemplate === null || webhook.textTemplate === undefined
           ? "收到新短信\n设备  {{device_label}}\n收信卡  {{recipient}}\n号码  {{number}}\n时间  {{time}}\n内容  {{text}}"
           : String(webhook.textTemplate),
+      payloadTemplate: str(webhook.payloadTemplate ?? webhook.payload_template),
       headers: recordToHeaderRows(webhook.headers),
     },
     bark: {
@@ -279,6 +281,7 @@ export function buildWebhookPayload(form: WebhookForm, forTest = false) {
     timeoutMs: Number(form.timeoutMs) || 5000,
     retryMax: Number(form.retryMax) || 3,
     textTemplate: String(form.textTemplate || ""),
+    payloadTemplate: String(form.payloadTemplate || ""),
     headers: headerRowsToRecord(form.headers),
   };
 }
