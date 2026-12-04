@@ -42,8 +42,7 @@ function ZhItems() {
         <strong className="text-indigo-600 dark:text-indigo-400">不得使用属于他人的生产用订户凭证</strong>。
       </Item>
       <Item index={3}>
-        本地定制版中，单独授权的测试卡可使用普通蜂窝短信。对其余 MCC 460 / 461（中国大陆）SIM 卡，系统将<strong className="text-red-500 dark:text-red-400">自动强制飞行模式并写入卡策略</strong>
-        ；向 +86 号段发送短信会被服务端拦截。上述为代码层强制控制，严禁移除、绕过、禁用、伪装或破坏。
+        242 授权部署支持各运营商 SIM 卡的普通蜂窝短信。登录网页后，可手动向 +86 号码发送短信。发送频率受系统配额限制。
       </Item>
       <Item index={4}>
         <strong className="text-red-500 dark:text-red-400">禁止用途：</strong>
@@ -91,12 +90,7 @@ function EnItems() {
         .
       </Item>
       <Item index={3}>
-        This local build permits cellular SMS for the individually authorized test SIM. For other MCC 460 / 461 (Chinese mainland) SIM cards, the system will{" "}
-        <strong className="text-red-500 dark:text-red-400">
-          automatically force airplane mode and write a card policy
-        </strong>
-        ; SMS to +86 numbers is blocked by the server. These are code-enforced controls and must not be removed,
-        bypassed, disabled, disguised, or tampered with.
+        The authorized 242 deployment supports cellular SMS across SIM carriers. Signed-in users can send cellular SMS to +86 numbers from the web interface, subject to the SMS quota.
       </Item>
       <Item index={4}>
         <strong className="text-red-500 dark:text-red-400">Prohibited uses:</strong>{" "}

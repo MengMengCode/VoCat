@@ -768,6 +768,28 @@ func TestBlockedSMSDestination(t *testing.T) {
 	}
 }
 
+func TestWebSMSDestinationPolicy(t *testing.T) {
+	// Use an empty body so the allowed path stops at payload validation.
+	for _, bearer := range []bool{false, true} {
+		r := httptest.NewRequest(http.MethodPost, "/api/sms/send", strings.NewReader(
+			`{"device_id":"test-modem","phone":"+8613800000000","message":""}`))
+		if bearer {
+			r.Header.Set("Authorization", "Bearer test")
+		}
+		s := &Server{devices: fakeDeviceController{}, maxRequestBodyBytes: 4096, logger: regionTestLogger()}
+		w := httptest.NewRecorder()
+		s.handleSMSSend(w, r)
+		var envelope errorEnvelope
+		if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		wantBlock := bearer || !device.LocalCellularSMSEnabled()
+		if envelope.Error.Code == "" || (envelope.Error.Code == "blocked_destination") != wantBlock {
+			t.Fatalf("bearer=%v: unexpected response %s", bearer, w.Body.String())
+		}
+	}
+}
+
 func TestHandleSMSSendEnforcesGlobalHourlyLimit(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(ctx, ":memory:")

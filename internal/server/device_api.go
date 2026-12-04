@@ -2507,7 +2507,7 @@ func modemSummary(snapshot *device.Snapshot, phone string, phoneSource string) m
 		"home_carrier_plmn":         homePLMN,
 		"home_carrier_country_code": homeCountry,
 		"service_blocked":           blockedReason != "",
-		"cellular_sms_only":         smsGrant,
+		"cellular_sms_only":         smsGrant && device.RegionBlockReason(snapshot.IMSI) != "",
 		"blocked_reason":            blockedReason,
 		"network_mode":              snapshot.AccessTech,
 		"network_duplex":            "",

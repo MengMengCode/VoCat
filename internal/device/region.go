@@ -1,8 +1,6 @@
 package device
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"unicode"
@@ -76,25 +74,16 @@ func RegionBlockReason(imsi string) string {
 	return i18n.Tf("SIM 卡归属地为%s（MCC %s），本服务不向该地区卡片提供数据/短信/VoWiFi", i18n.T(country), mcc)
 }
 
-// authorizedSMSCardDigest is set at link time for the single-card 242 build.
-var authorizedSMSCardDigest string
+// cellularSMSDeployment identifies the separately authorized local build.
+var cellularSMSDeployment string
 
-func HasCellularSMSGrant(imsi string) bool {
-	return matchesCellularSMSGrant(imsi, authorizedSMSCardDigest)
+func LocalCellularSMSEnabled() bool {
+	return cellularSMSDeployment == "242"
 }
 
-func matchesCellularSMSGrant(imsi, digest string) bool {
-	imsi = strings.TrimSpace(imsi)
-	if len(digest) != sha256.Size*2 || len(imsi) != 15 || !strings.HasPrefix(imsi, "46001") {
-		return false
-	}
-	for _, digit := range imsi {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	sum := sha256.Sum256([]byte(imsi))
-	return hex.EncodeToString(sum[:]) == digest
+func HasCellularSMSGrant(imsi string) bool {
+	mcc, _ := CardMCCMNC(imsi)
+	return LocalCellularSMSEnabled() && mcc != ""
 }
 
 // regionBlockError reports whether the currently inserted SIM must not be

@@ -245,7 +245,11 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "device_required", "a sending device is required")
 		return
 	}
-	if blocked, reason := device.BlockedSMSDestination(request.Phone); blocked {
+	blocked, reason := device.BlockedSMSDestination(request.Phone)
+	_, bearer := bearerToken(r)
+	// handleAPI has already authenticated the session and validated CSRF.
+	localCellularSend := blocked && device.LocalCellularSMSEnabled() && !bearer
+	if blocked && !localCellularSend {
 		writeError(w, http.StatusBadRequest, "blocked_destination", reason)
 		return
 	}
@@ -291,7 +295,7 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if config.VoWiFiEnabled && s.vowifi != nil {
+	if !localCellularSend && config.VoWiFiEnabled && s.vowifi != nil {
 		state, stateErr := s.vowifi.State(request.DeviceID)
 		sender, canSendIMS := s.vowifi.(imsSMSController)
 		if stateErr == nil && state.IMSReady && state.SMSReady && canSendIMS {
