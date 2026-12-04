@@ -1892,6 +1892,30 @@ func enforceCardRegion(
 		// Region unknown: hold the current state rather than block or restore.
 		return
 	}
+	if device.HasCellularSMSGrant(imsi) {
+		iccid := strings.TrimSpace(snapshot.ICCID)
+		if iccid == "" {
+			return
+		}
+		policy, err := database.CardPolicy(ctx, iccid)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			policy = store.CardPolicy{ICCID: iccid, IPVersion: "IPV4V6"}
+		case err != nil:
+			logger.Warn("read cellular SMS policy", "device_id", id, "error", err)
+			return
+		case policy.Source != cardPolicySourceRegionBlock && policy.Source != "default":
+			return
+		}
+		policy.Source = "authorized_cellular_sms"
+		policy.AirplaneEnabled = false
+		policy.VoWiFiEnabled = false
+		policy.NetworkEnabled = false
+		if err := database.UpsertCardPolicy(ctx, policy); err != nil {
+			logger.Warn("save cellular SMS policy", "device_id", id, "error", err)
+		}
+		return
+	}
 	if reason := device.RegionBlockReason(imsi); reason != "" {
 		if !snapshot.FlightMode {
 			flightContext, cancelFlight := context.WithTimeout(ctx, flightModeTransitionTimeout)

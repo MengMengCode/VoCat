@@ -2,7 +2,9 @@ package device
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -134,4 +136,20 @@ func TestSendSMSBlockedForRestrictedRegionSIM(t *testing.T) {
 		t.Fatalf("SubmissionStatus = %q, want region_blocked", result.SubmissionStatus)
 	}
 	client.assertDone(t)
+}
+
+func TestSingleCardCellularSMSGrant(t *testing.T) {
+	const card = "460011234567890"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(card)))
+	if !matchesCellularSMSGrant(card, digest) {
+		t.Fatal("expected grant for the enrolled SIM")
+	}
+	for _, other := range []string{"", "460011234567891", "461011234567890"} {
+		if matchesCellularSMSGrant(other, digest) {
+			t.Fatal("grant matched a different SIM")
+		}
+	}
+	if matchesCellularSMSGrant(card, "") || RegionBlockReason(card) == "" {
+		t.Fatal("unenrolled build and non-SMS services must keep the regional policy")
+	}
 }

@@ -1,6 +1,8 @@
 package device
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"unicode"
@@ -74,13 +76,34 @@ func RegionBlockReason(imsi string) string {
 	return i18n.Tf("SIM 卡归属地为%s（MCC %s），本服务不向该地区卡片提供数据/短信/VoWiFi", i18n.T(country), mcc)
 }
 
+// authorizedSMSCardDigest is set at link time for the single-card 242 build.
+var authorizedSMSCardDigest string
+
+func HasCellularSMSGrant(imsi string) bool {
+	return matchesCellularSMSGrant(imsi, authorizedSMSCardDigest)
+}
+
+func matchesCellularSMSGrant(imsi, digest string) bool {
+	imsi = strings.TrimSpace(imsi)
+	if len(digest) != sha256.Size*2 || len(imsi) != 15 || !strings.HasPrefix(imsi, "46001") {
+		return false
+	}
+	for _, digit := range imsi {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	sum := sha256.Sum256([]byte(imsi))
+	return hex.EncodeToString(sum[:]) == digest
+}
+
 // regionBlockError reports whether the currently inserted SIM must not be
 // served. It reads only the cached snapshot IMSI and never issues an extra AT
 // command, so it adds no modem round-trip and leaves guarded command
 // transcripts untouched. A missing snapshot or IMSI yields nil (fail-open);
 // the periodic region enforcement forces airplane mode as the authoritative
 // backstop.
-func (manager *Manager) regionBlockError(state *managedDevice) error {
+func (manager *Manager) regionBlockError(state *managedDevice, cellularSMS bool) error {
 	manager.mu.RLock()
 	var snapshot *Snapshot
 	if state.snapshot != nil {
@@ -88,7 +111,7 @@ func (manager *Manager) regionBlockError(state *managedDevice) error {
 		snapshot = &value
 	}
 	manager.mu.RUnlock()
-	if snapshot == nil {
+	if snapshot == nil || (cellularSMS && HasCellularSMSGrant(snapshot.IMSI)) {
 		return nil
 	}
 	if reason := RegionBlockReason(snapshot.IMSI); reason != "" {

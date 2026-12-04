@@ -288,7 +288,7 @@ func (manager *Manager) SetNetwork(
 		}
 		candidate = manager.candidateFor(state)
 		if request.Enabled {
-			if err := manager.regionBlockError(state); err != nil {
+			if err := manager.regionBlockError(state, false); err != nil {
 				return NetworkResult{}, err
 			}
 		}
@@ -362,7 +362,7 @@ func (manager *Manager) SetNetwork(
 		return NetworkResult{}, err
 	}
 	if request.Enabled {
-		if err := manager.regionBlockError(state); err != nil {
+		if err := manager.regionBlockError(state, false); err != nil {
 			manager.setResult(id, state, nil, err)
 			return NetworkResult{}, err
 		}

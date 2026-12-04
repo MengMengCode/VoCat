@@ -49,7 +49,7 @@ func (manager *Manager) SendSMS(
 		manager.setResult(id, state, nil, err)
 		return result, err
 	}
-	if err := manager.regionBlockError(state); err != nil {
+	if err := manager.regionBlockError(state, true); err != nil {
 		result.SubmissionStatus = "region_blocked"
 		manager.setResult(id, state, nil, err)
 		return result, err

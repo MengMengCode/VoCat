@@ -2489,7 +2489,11 @@ func modemSummary(snapshot *device.Snapshot, phone string, phoneSource string) m
 		IMSI: snapshot.IMSI, ICCID: snapshot.ICCID, SPN: snapshot.SPN,
 		GID1: snapshot.GID1, GID2: snapshot.GID2, MNCLength: snapshot.MNCLength,
 	})
+	smsGrant := device.HasCellularSMSGrant(snapshot.IMSI)
 	blockedReason := device.RegionBlockReason(snapshot.IMSI)
+	if smsGrant {
+		blockedReason = ""
+	}
 	return map[string]any{
 		"operator":                  snapshot.OperatorName,
 		"native_mcc":                mcc,
@@ -2503,6 +2507,7 @@ func modemSummary(snapshot *device.Snapshot, phone string, phoneSource string) m
 		"home_carrier_plmn":         homePLMN,
 		"home_carrier_country_code": homeCountry,
 		"service_blocked":           blockedReason != "",
+		"cellular_sms_only":         smsGrant,
 		"blocked_reason":            blockedReason,
 		"network_mode":              snapshot.AccessTech,
 		"network_duplex":            "",
