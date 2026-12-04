@@ -67,21 +67,22 @@ type smsNotification struct {
 	ICCID       string
 	Time        time.Time
 	Content     string
-	// Voicemail marks a Visual Voicemail new-message notification: Number is
-	// then the caller, Time when the message was left, and its length and the
-	// mailbox count replace the content line.
+	// Voicemail marks a Visual Voicemail new-message notification: the caller,
+	// length and mailbox count replace the content line. Number and Time stay
+	// the SMS sender and arrival time, because any SMS body can claim to be one.
 	Voicemail bool
+	Caller    string // as the body claims it
 	Length    string // seconds; empty when the operator sent none
 	Unread    string
 }
 
 // voicemailLines are the lines that stand in for an SMS content line.
 func (value smsNotification) voicemailLines(separator string) string {
-	lines := "未读" + separator + value.Unread
+	lines := []string{"留言人" + separator + value.Caller}
 	if value.Length != "" {
-		lines = "时长" + separator + value.Length + " 秒\n" + lines
+		lines = append(lines, "时长"+separator+value.Length+" 秒")
 	}
-	return lines
+	return strings.Join(append(lines, "未读"+separator+value.Unread), "\n")
 }
 
 func (value smsNotification) Title() string {
@@ -351,14 +352,10 @@ func (s *Server) newSMSNotification(ctx context.Context, message store.SMSMessag
 		Content:     smsdecode.Preview(message.Body),
 	}
 	if voicemail, ok := smsdecode.ParseVoicemail(message.Body); ok {
-		// The SMS itself comes from the operator's voicemail short code.
 		notification.Voicemail = true
-		notification.Number = firstNonEmpty(voicemail.Sender, "--")
+		notification.Caller = firstNonEmpty(voicemail.Sender, "--")
 		notification.Unread = firstNonEmpty(voicemail.Unread, "--")
 		notification.Length = voicemail.Length
-		if !voicemail.Time.IsZero() {
-			notification.Time = voicemail.Time
-		}
 	}
 	return notification
 }

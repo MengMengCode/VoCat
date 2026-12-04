@@ -2,7 +2,6 @@ package smsdecode
 
 import (
 	"strings"
-	"time"
 
 	"vocat/internal/i18n"
 )
@@ -22,11 +21,11 @@ const (
 )
 
 // Voicemail is a new-message SYNC notification: one deposit in the mailbox.
+// Its fields are whatever the body says; nothing proves the operator sent it.
 type Voicemail struct {
-	Sender string    // caller number; empty when withheld
-	Time   time.Time // when it was left; zero when the operator's date is unreadable
-	Unread string    // new messages in the mailbox, as sent
-	Length string    // seconds, as sent
+	Sender string // caller number; empty when withheld
+	Unread string // new messages in the mailbox, as sent
+	Length string // seconds, as sent
 }
 
 // ParseVoicemail reports whether body announces a new voice message.
@@ -35,8 +34,7 @@ func ParseVoicemail(body string) (Voicemail, bool) {
 	if !ok || fields["ev"] != "NM" || (fields["t"] != "v" && fields["t"] != "") {
 		return Voicemail{}, false
 	}
-	left, _ := time.Parse("02/01/2006 15:04 -0700", fields["dt"])
-	return Voicemail{Sender: fields["s"], Time: left, Unread: fields["c"], Length: fields["l"]}, true
+	return Voicemail{Sender: fields["s"], Unread: fields["c"], Length: fields["l"]}, true
 }
 
 func vvmSyncFields(value string) (map[string]string, bool) {

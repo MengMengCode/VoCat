@@ -2,7 +2,6 @@ package smsdecode
 
 import (
 	"testing"
-	"time"
 
 	"vocat/internal/i18n"
 )
@@ -47,12 +46,8 @@ func TestPreviewLeavesOtherBodiesUnchanged(t *testing.T) {
 
 func TestParseVoicemail(t *testing.T) {
 	got, ok := ParseVoicemail("//VVM:SYNC:ev=NM;id=51;c=9;t=v;s=15555550123;dt=30/11/2026 13:53 -0800;l=55")
-	want := time.Date(2026, 11, 30, 21, 53, 0, 0, time.UTC)
-	if !ok || got.Sender != "15555550123" || got.Unread != "9" || got.Length != "55" || !got.Time.Equal(want) {
-		t.Fatalf("ParseVoicemail = (%+v, %v)", got, ok)
-	}
-	if got, ok := ParseVoicemail("//VVM:SYNC:ev=NM;c=1;t=v;dt=yesterday"); !ok || !got.Time.IsZero() {
-		t.Fatalf("unreadable date: (%+v, %v), want ok with zero time", got, ok)
+	if want := (Voicemail{Sender: "15555550123", Unread: "9", Length: "55"}); !ok || got != want {
+		t.Fatalf("ParseVoicemail = (%+v, %v), want %+v", got, ok, want)
 	}
 	for _, body := range []string{"//VVM:SYNC:ev=MBU;c=0", "//VVM:SYNC:ev=NM;c=1;t=f", "//VVM:STATUS:st=R", "Hello"} {
 		if _, ok := ParseVoicemail(body); ok {

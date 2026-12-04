@@ -325,12 +325,12 @@ func TestVoicemailNotificationUsesItsOwnTemplate(t *testing.T) {
 		DeviceID: "EC20", LocalPhone: "+15555550100", Peer: "127", Timestamp: time.Unix(1_700_000_000, 0),
 		Body: "//VVM:SYNC:ev=NM;id=51;c=9;t=v;s=15555550123;dt=30/11/2026 13:53 -0800;l=55",
 	})
-	// The caller and the time the message was left replace the short code and the SMS arrival time.
-	wantTelegram := "📼 新语音留言\n设备：EC20\n本机号码：+15555550100\n来自：15555550123\n时间：2026-12-01 05:53:00\n时长：55 秒\n未读：9"
+	// The sender and arrival time stay the SMS's own; the caller is a separate line.
+	wantTelegram := "📼 新语音留言\n设备：EC20\n本机号码：+15555550100\n来自：127\n时间：2023-11-15 06:13:20\n留言人：15555550123\n时长：55 秒\n未读：9"
 	if got := message.TelegramText(); got != wantTelegram {
 		t.Errorf("TelegramText() = %q, want %q", got, wantTelegram)
 	}
-	wantText := "收到新语音留言\n设备  EC20\n本机号码  +15555550100\n号码  15555550123\n时间  2026-12-01 05:53:00\n时长  55 秒\n未读  9"
+	wantText := "收到新语音留言\n设备  EC20\n本机号码  +15555550100\n号码  127\n时间  2023-11-15 06:13:20\n留言人  15555550123\n时长  55 秒\n未读  9"
 	if got := message.Text(); got != wantText {
 		t.Errorf("Text() = %q, want %q", got, wantText)
 	}
@@ -341,5 +341,10 @@ func TestVoicemailNotificationUsesItsOwnTemplate(t *testing.T) {
 	plain := server.newSMSNotification(ctx, store.SMSMessage{DeviceID: "EC20", Peer: "127", Body: "//VVM:SYNC:ev=MBU;c=0", Timestamp: time.Unix(1_700_000_000, 0)})
 	if plain.Voicemail || plain.Title() != "收到新短信" || plain.Number != "127" {
 		t.Errorf("mailbox update notification = %#v", plain)
+	}
+	// Any SMS can carry a VVM body: its real sender must stay visible.
+	spoofed := server.newSMSNotification(ctx, store.SMSMessage{DeviceID: "EC20", Peer: "+15555550999", Body: "//VVM:SYNC:ev=NM;c=1;t=v;s=15555550123", Timestamp: time.Unix(1_700_000_000, 0)})
+	if spoofed.Number != "+15555550999" || !strings.Contains(spoofed.TelegramText(), "来自：+15555550999\n") {
+		t.Errorf("spoofed voicemail hides its sender: %q", spoofed.TelegramText())
 	}
 }
