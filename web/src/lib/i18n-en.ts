@@ -1431,6 +1431,11 @@ export const EN_DICT: Record<string, string> = {
   "国家规则 — {name}": "Country Rules — {name}",
   "本机：{phone}": "Local: {phone}",
   "设备：{device}": "Device: {device}",
+  "全部号码": "All numbers",
+  "未识别号码": "Unknown number",
+  "搜索联系人/内容/本机号码": "Search contacts, messages, or local number",
+  "按本机号码筛选": "Filter by local number",
+  "没有匹配当前筛选条件的会话": "No conversations match the current filter",
   "确定删除实例 {id}？": "Delete instance {id}?",
   "确定对设备 {id} 执行 IP 轮换？": "Rotate the IP of device {id}?",
   "确定对设备 {id} 发起 VoWiFi 环境的重新连接拨号？这将在后台重新注册 IMS 链路。":
