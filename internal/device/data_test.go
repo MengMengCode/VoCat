@@ -823,3 +823,24 @@ func TestReRegisterOperatorRecoversDeregisteredModeWithAutomaticSelection(t *tes
 	}
 	client.assertDone(t)
 }
+
+func TestSetNetworkML307TogglesAutoconnAroundCGACT(t *testing.T) {
+	client := &transcriptClient{steps: []clientStep{
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,0")},
+		{command: `AT+CGDCONT=1,"IP","CMHK"`, response: okResponse()},
+		{command: "AT+CGATT=1", response: okResponse()},
+		{command: "AT+CGACT=1,1", response: okResponse()},
+		{command: `AT+MUECONFIG="autoconn",1`, response: okResponse()},
+		{command: `AT+MUECONFIG="autoconn",0`, response: okResponse()},
+		{command: "AT+CGACT=0,1", response: okResponse()},
+	}}
+	manager, id := newStartedATDataTestManager(t, client, &fakeATHostLink{})
+	manager.devices[id].candidate.Product = "ML307A"
+	if _, err := manager.SetNetwork(context.Background(), id, NetworkRequest{Enabled: true, APN: "CMHK", IPVersion: "IP"}); err != nil {
+		t.Fatalf("enable ML307 network: %v", err)
+	}
+	if _, err := manager.SetNetwork(context.Background(), id, NetworkRequest{Enabled: false}); err != nil {
+		t.Fatalf("disable ML307 network: %v", err)
+	}
+	client.assertDone(t)
+}
