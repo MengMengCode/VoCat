@@ -27,10 +27,15 @@ const (
 	DeviceLimitSettingKey    = "developer.device_limit"
 	SMSHourlyLimitKey        = "developer.sms_hourly_limit"
 	AutoClearModemStorageKey = "sms.auto_clear_modem_storage"
+	AutoDeleteOTPKey         = "sms.auto_delete_otp"
 	DefaultDeviceLimit       = 5
 	MaxDeviceLimit           = 10
 	DefaultSMSHourlyLimit    = 10
 	MaxSMSHourlyLimit        = 20
+
+	DefaultAutoDeleteOTPTTLMinutes = 60
+	MinAutoDeleteOTPTTLMinutes     = 5
+	MaxAutoDeleteOTPTTLMinutes     = 43200
 )
 
 func DeviceLimit(ctx context.Context, database *store.Store, enabled bool) int {
@@ -120,6 +125,54 @@ func SetAutoClearModemStorage(ctx context.Context, database *store.Store, enable
 		return err
 	}
 	return database.UpsertAppSetting(ctx, store.AppSetting{Key: AutoClearModemStorageKey, Value: value})
+}
+
+// AutoDeleteOTPConfig controls delayed background pruning of inbound one-time
+// numeric verification SMS from SQLite history.
+type AutoDeleteOTPConfig struct {
+	Enabled    bool `json:"enabled"`
+	TTLMinutes int  `json:"ttl_minutes"`
+}
+
+// AutoDeleteOTP returns the persisted OTP auto-cleanup policy. It defaults to
+// disabled with a 60-minute retention window so upgrades never delete messages
+// unless the administrator explicitly opts in.
+func AutoDeleteOTP(ctx context.Context, database *store.Store) AutoDeleteOTPConfig {
+	cfg := AutoDeleteOTPConfig{
+		Enabled:    false,
+		TTLMinutes: DefaultAutoDeleteOTPTTLMinutes,
+	}
+	if database == nil {
+		return cfg
+	}
+	setting, err := database.AppSetting(ctx, AutoDeleteOTPKey)
+	if err != nil {
+		return cfg
+	}
+	var stored AutoDeleteOTPConfig
+	if json.Unmarshal(setting.Value, &stored) != nil {
+		return cfg
+	}
+	cfg.Enabled = stored.Enabled
+	if stored.TTLMinutes >= MinAutoDeleteOTPTTLMinutes && stored.TTLMinutes <= MaxAutoDeleteOTPTTLMinutes {
+		cfg.TTLMinutes = stored.TTLMinutes
+	}
+	return cfg
+}
+
+func SetAutoDeleteOTP(ctx context.Context, database *store.Store, cfg AutoDeleteOTPConfig) error {
+	if cfg.TTLMinutes < MinAutoDeleteOTPTTLMinutes || cfg.TTLMinutes > MaxAutoDeleteOTPTTLMinutes {
+		return fmt.Errorf(
+			"OTP retention TTL must be between %d and %d minutes",
+			MinAutoDeleteOTPTTLMinutes,
+			MaxAutoDeleteOTPTTLMinutes,
+		)
+	}
+	value, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return database.UpsertAppSetting(ctx, store.AppSetting{Key: AutoDeleteOTPKey, Value: value})
 }
 
 // ResetExperimental restores every mutable developer-only setting. It is

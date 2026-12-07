@@ -615,6 +615,84 @@ func (s *Store) DeleteSMSMessage(ctx context.Context, id int64) error {
 	return requireAffected(result)
 }
 
+// PruneExpiredVerificationSMS deletes completed, cleanly decoded inbound SMS
+// messages whose effective age — measured from MAX(message_time, created_at) so
+// delayed modem syncs always remain visible and pushable for the full retention
+// window — is at or before cutoff and whose body matches isOTP.
+func (s *Store) PruneExpiredVerificationSMS(
+	ctx context.Context,
+	cutoff time.Time,
+	isOTP func(body string) bool,
+) (int64, error) {
+	if isOTP == nil {
+		return 0, nil
+	}
+	cutoffUnix := cutoff.UTC().Unix()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, message_id, body, extra_json
+		FROM sms_messages
+		WHERE direction IN ('inbound', 'received')
+			AND MAX(message_time, created_at) <= ?
+		ORDER BY id ASC
+	`, cutoffUnix)
+	if err != nil {
+		return 0, fmt.Errorf("query candidate OTP SMS for pruning: %w", err)
+	}
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var messageID, body, extraRaw string
+		if scanErr := rows.Scan(&id, &messageID, &body, &extraRaw); scanErr != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan candidate OTP SMS: %w", scanErr)
+		}
+		extra := json.RawMessage(extraRaw)
+		if !ConcatSMSReadyToNotify(messageID, extra) || SMSDecodeError(extra) != "" {
+			continue
+		}
+		if isOTP(body) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close candidate OTP SMS cursor: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate candidate OTP SMS: %w", err)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	const batchSize = 200
+	var totalDeleted int64
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := fmt.Sprintf("DELETE FROM sms_messages WHERE id IN (%s)", strings.Join(placeholders, ","))
+		res, execErr := s.db.ExecContext(ctx, query, args...)
+		if execErr != nil {
+			return totalDeleted, fmt.Errorf("delete expired OTP SMS batch: %w", execErr)
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return totalDeleted, fmt.Errorf("read deleted OTP SMS count: %w", affErr)
+		}
+		totalDeleted += affected
+	}
+	return totalDeleted, nil
+}
+
 func (s *Store) DeleteSMSThread(
 	ctx context.Context,
 	deviceID string,

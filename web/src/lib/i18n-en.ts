@@ -1519,6 +1519,20 @@ export const EN_DICT: Record<string, string> = {
   "模组短信存储已满，新短信可能无法接收": "Modem SMS storage is full; new messages may not be received",
   "SIM 短信存储已满，新短信可能无法接收": "SIM SMS storage is full; new messages may not be received",
   "模组和 SIM 短信存储已满，新短信可能无法接收": "Modem and SIM SMS storage are full; new messages may not be received",
+  "自动清理一次性验证码": "Auto-delete one-time verification codes",
+  "按保留时长自动删除过期的纯数字及一次性验证码短信":
+    "Automatically delete expired numeric and one-time verification messages after the retention period",
+  "验证码保留时长": "Verification code retention",
+  "15 分钟": "15 minutes",
+  "30 分钟": "30 minutes",
+  "1 小时": "1 hour",
+  "6 小时": "6 hours",
+  "3 天": "3 days",
+  "仅清理入站满保留时长的 4–8 位纯数字及含明确验证码标识的短信；以消息入库与接收时间的较晚者计时，账单、卡尾号、漫游提示及发出的短信不会删除。":
+    "Only inbound 4–8 digit numeric messages and messages with explicit OTP keywords older than the retention period (measured from the later of message time and archive time) are deleted. Billing alerts, card-ending notices, roaming tips, and outbound SMS are kept.",
+  "已开启验证码短信自动清理": "Verification SMS auto-cleanup is on",
+  "已关闭验证码短信自动清理": "Verification SMS auto-cleanup is off",
+  "验证码保留时长已保存": "Verification code retention saved",
 
   "使用当前SIM向运营商获取E911登记页面，填写地址后返回此处查询结果。": "Use the current SIM to obtain the carrier's E911 registration page, then return here to check the result.",
   "此线路的自动登记已接入，尚未完成实卡验证。": "Automatic registration is implemented for this line but has not been verified with a real SIM.",

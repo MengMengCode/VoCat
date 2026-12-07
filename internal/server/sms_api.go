@@ -24,32 +24,104 @@ type imsSMSController interface {
 	SendSMS(context.Context, string, vowifi.SMSSubmitRequest) (vowifi.SMSSubmitResult, error)
 }
 
+func (s *Server) smsSettingsPayload(ctx context.Context) map[string]any {
+	otpCfg := developer.AutoDeleteOTP(ctx, s.store)
+	return map[string]any{
+		"auto_clear_modem_storage":    developer.AutoClearModemStorage(ctx, s.store),
+		"auto_delete_otp_enabled":     otpCfg.Enabled,
+		"auto_delete_otp_ttl_minutes": otpCfg.TTLMinutes,
+	}
+}
+
+func (s *Server) applySMSOtpRetention(ctx context.Context) error {
+	if s.store == nil {
+		return nil
+	}
+	cfg := developer.AutoDeleteOTP(ctx, s.store)
+	if !cfg.Enabled {
+		return nil
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(cfg.TTLMinutes) * time.Minute)
+	deleted, err := s.store.PruneExpiredVerificationSMS(ctx, cutoff, smsdecode.IsVerificationCodeSMS)
+	if err != nil {
+		return err
+	}
+	if deleted > 0 {
+		s.logger.Info("expired verification SMS pruned", "count", deleted, "ttl_minutes", cfg.TTLMinutes)
+	}
+	return nil
+}
+
+// StartSMSOtpRetentionLoop prunes expired inbound verification SMS once at
+// startup (when enabled) and periodically on interval until ctx is cancelled.
+func (s *Server) StartSMSOtpRetentionLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	if err := s.applySMSOtpRetention(ctx); err != nil {
+		s.logger.Warn("apply SMS OTP retention failed", "error", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.applySMSOtpRetention(ctx); err != nil {
+				s.logger.Warn("apply SMS OTP retention failed", "error", err)
+			}
+		}
+	}
+}
+
 func (s *Server) handleSMSSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"auto_clear_modem_storage": developer.AutoClearModemStorage(r.Context(), s.store),
-		}})
+		writeJSON(w, http.StatusOK, map[string]any{"data": s.smsSettingsPayload(r.Context())})
 	case http.MethodPut:
 		var request struct {
-			AutoClearModemStorage *bool `json:"auto_clear_modem_storage"`
+			AutoClearModemStorage   *bool `json:"auto_clear_modem_storage"`
+			AutoDeleteOTPEnabled    *bool `json:"auto_delete_otp_enabled"`
+			AutoDeleteOTPTTLMinutes *int  `json:"auto_delete_otp_ttl_minutes"`
 		}
 		if err := s.decodeJSON(w, r, &request); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		if request.AutoClearModemStorage == nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", "auto_clear_modem_storage is required")
+		if request.AutoClearModemStorage == nil &&
+			request.AutoDeleteOTPEnabled == nil &&
+			request.AutoDeleteOTPTTLMinutes == nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "at least one SMS setting field is required")
 			return
 		}
-		if err := developer.SetAutoClearModemStorage(r.Context(), s.store, *request.AutoClearModemStorage); err != nil {
-			s.writeStoreError(w, err)
-			return
+		if request.AutoClearModemStorage != nil {
+			if err := developer.SetAutoClearModemStorage(r.Context(), s.store, *request.AutoClearModemStorage); err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+			s.recordAudit(r.Context(), "admin", "settings.sms.auto_clear_modem_storage", "settings", "sms", "success", "modem SMS auto-clear updated")
 		}
-		s.recordAudit(r.Context(), "admin", "settings.sms.auto_clear_modem_storage", "settings", "sms", "success", "modem SMS auto-clear updated")
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"auto_clear_modem_storage": developer.AutoClearModemStorage(r.Context(), s.store),
-		}})
+		if request.AutoDeleteOTPEnabled != nil || request.AutoDeleteOTPTTLMinutes != nil {
+			otpCfg := developer.AutoDeleteOTP(r.Context(), s.store)
+			if request.AutoDeleteOTPEnabled != nil {
+				otpCfg.Enabled = *request.AutoDeleteOTPEnabled
+			}
+			if request.AutoDeleteOTPTTLMinutes != nil {
+				otpCfg.TTLMinutes = *request.AutoDeleteOTPTTLMinutes
+			}
+			if err := developer.SetAutoDeleteOTP(r.Context(), s.store, otpCfg); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_otp_retention", err.Error())
+				return
+			}
+			s.recordAudit(r.Context(), "admin", "settings.sms.auto_delete_otp", "settings", "sms", "success", "SMS OTP auto-cleanup updated")
+			if otpCfg.Enabled {
+				if err := s.applySMSOtpRetention(r.Context()); err != nil {
+					s.logger.Warn("apply SMS OTP retention failed", "error", err)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": s.smsSettingsPayload(r.Context())})
 	default:
 		w.Header().Set("Allow", "GET, PUT")
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
