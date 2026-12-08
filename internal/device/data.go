@@ -36,6 +36,10 @@ type atHostDataSession interface {
 	Close(context.Context) error
 }
 
+type atHostDataDisabledChecker interface {
+	VerifyDisabled(context.Context, string) error
+}
+
 // atHostDataLink starts a host-side lease on a cellular network interface.
 // Linux runs a foreground busybox udhcpc with protected routing; other
 // platforms return ErrDataBackendUnavailable. If startup cleanup fails, Start
@@ -397,6 +401,7 @@ func (manager *Manager) setATNetwork(
 	profile := state.atProfile.PDP
 
 	if !enabled {
+		hadOwnedSession := state.atHostSession != nil || state.dataSession != nil
 		// Fail closed on the host path first: even a wedged modem must not
 		// leave an application routing through the cellular interface.
 		if err := manager.closeATHostSessionLocked(state); err != nil {
@@ -408,6 +413,12 @@ func (manager *Manager) setATNetwork(
 		client, err := manager.clientLocked(ctx, state, candidate)
 		if err != nil {
 			return NetworkResult{}, err
+		}
+		if detail, err := manager.ec20DisabledHostData(ctx, client, candidate, hadOwnedSession); err != nil {
+			return NetworkResult{}, err
+		} else if detail != "" {
+			return NetworkResult{Enabled: false, Backend: "at", Interface: networkInterface,
+				APN: apn, IPVersion: ipVersion, Detail: detail}, nil
 		}
 		if err := manager.deactivatePDPContext(ctx, client, candidate, profile); err != nil {
 			return NetworkResult{}, err
@@ -518,6 +529,88 @@ func (manager *Manager) setATNetwork(
 		IPVersion: ipVersion,
 		Detail:    "PDP context activated and host lease established",
 	}, nil
+}
+
+// LTE must retain its last PDN while registered. This preflight does not
+// suppress a failed deactivate: it avoids issuing that invalid operation only
+// after independently proving there is no host data path or owned session.
+func (manager *Manager) ec20DisabledHostData(ctx context.Context, client modem.Client, candidate modem.Candidate, hadOwnedSession bool) (string, error) {
+	if hadOwnedSession || candidate.VendorID != "2c7c" || candidate.ProductID != "0125" || candidate.NetworkInterface == "" {
+		return "", nil
+	}
+	checker, ok := manager.atHostDataLink.(atHostDataDisabledChecker)
+	if !ok {
+		return "", nil
+	}
+	if err := checker.VerifyDisabled(ctx, candidate.NetworkInterface); err != nil {
+		return "", fmt.Errorf("verify EC20 host data disabled: %w", err)
+	}
+	response, err := manager.command(ctx, client, "AT+CGACT?")
+	if err != nil {
+		return "", err
+	}
+	active, count, err := checkedPDPContextState(response, atDataPDPContextID)
+	if err != nil {
+		return "", err
+	}
+	if !active {
+		return "Host data disabled; PDP context already inactive", nil
+	}
+	if count != 1 {
+		return "", nil
+	}
+	response, err = manager.command(ctx, client, "AT+CEREG?")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range response.Lines {
+		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(line)), "+CEREG:") {
+			continue
+		}
+		fields := strings.Split(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), ",")
+		if len(fields) < 2 {
+			return "", errors.New("invalid EPS registration query response")
+		}
+		n, nErr := strconv.Atoi(strings.TrimSpace(fields[0]))
+		status, statusErr := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if nErr != nil || statusErr != nil || n < 0 || n > 5 || status < 0 || status > 10 {
+			return "", errors.New("invalid EPS registration query response")
+		}
+		if status == 1 || status == 5 {
+			return "Host data disabled; last LTE default bearer retained", nil
+		}
+		return "", nil
+	}
+	return "", errors.New("missing EPS registration query response")
+}
+
+func checkedPDPContextState(response modem.Response, target int) (bool, int, error) {
+	seen := make(map[int]bool)
+	activeCount := 0
+	for _, line := range response.Lines {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CGACT:") {
+			continue
+		}
+		fields := strings.Split(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), ",")
+		if len(fields) != 2 {
+			return false, 0, errors.New("invalid PDP context state response")
+		}
+		cid, cidErr := strconv.Atoi(strings.TrimSpace(fields[0]))
+		state, stateErr := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if _, duplicate := seen[cid]; cidErr != nil || stateErr != nil || cid < 0 || (state != 0 && state != 1) || duplicate {
+			return false, 0, errors.New("invalid PDP context state response")
+		}
+		seen[cid] = state == 1
+		if state == 1 {
+			activeCount++
+		}
+	}
+	active, found := seen[target]
+	if !found {
+		return false, 0, errors.New("missing target PDP context state")
+	}
+	return active, activeCount, nil
 }
 
 // closeATHostSessionLocked closes the AT host session while the caller holds

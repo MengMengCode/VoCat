@@ -9,6 +9,7 @@ import (
 
 	"vocat/internal/device"
 	"vocat/internal/store"
+	"vocat/internal/vowifi"
 )
 
 type revertTestController struct {
@@ -46,9 +47,10 @@ func (c *revertTestController) Refresh(context.Context, string) (device.Snapshot
 
 func (c *revertTestController) ESIMListProfiles(_ context.Context, _ string) (device.EsimInfo, error) {
 	return device.EsimInfo{
+		AID: "A0000005591010FFFFFFFF8900000100",
 		Profiles: []device.EsimProfile{
-			{ICCID: "card-initial", AID: "A0000005591010FFFFFFFF8900000100"},
-			{ICCID: "card-task", AID: "A0000005591010FFFFFFFF8900000200"},
+			{ICCID: "card-initial", AID: "A0000005591010FFFFFFFF8900010001"},
+			{ICCID: "card-task", AID: "A0000005591010FFFFFFFF8900010002"},
 		},
 	}, nil
 }
@@ -62,7 +64,7 @@ func (c *revertTestController) ESIMSwitchProfile(_ context.Context, _ string, ic
 
 func TestAutomaticTaskRevertToInitialProfile(t *testing.T) {
 	s := blockedRegionServer(t, "310260123456789")
-	s.vowifi = &fakeVoWiFiController{}
+	s.vowifi = &fakeVoWiFiController{state: vowifi.State{Phase: vowifi.PhaseIdle}}
 
 	ctrl := &revertTestController{
 		registration: 1,
@@ -89,21 +91,21 @@ func TestAutomaticTaskRevertToInitialProfile(t *testing.T) {
 	}
 
 	initialPolicy := store.CardPolicy{
-		ICCID:          "card-initial",
+		ICCID:           "card-initial",
 		AirplaneEnabled: true,
-		VoWiFiEnabled:  true,
-		NetworkEnabled: false,
-		Source:         "user",
+		VoWiFiEnabled:   true,
+		NetworkEnabled:  false,
+		Source:          "user",
 	}
 	if err := s.store.UpsertCardPolicy(ctx, initialPolicy); err != nil {
 		t.Fatal(err)
 	}
 
 	taskPolicy := store.CardPolicy{
-		ICCID:          "card-task",
+		ICCID:           "card-task",
 		AirplaneEnabled: false,
-		NetworkEnabled: true,
-		Source:         "user",
+		NetworkEnabled:  true,
+		Source:          "user",
 	}
 	if err := s.store.UpsertCardPolicy(ctx, taskPolicy); err != nil {
 		t.Fatal(err)

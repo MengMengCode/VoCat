@@ -40,6 +40,34 @@ func newATHostDataLink() atHostDataLink {
 
 type linuxATHostDataLink struct{}
 
+func (link *linuxATHostDataLink) VerifyDisabled(ctx context.Context, networkInterface string) error {
+	iface, err := net.InterfaceByName(networkInterface)
+	if err != nil {
+		return fmt.Errorf("inspect host data interface: %w", err)
+	}
+	addresses, err := iface.Addrs()
+	if err != nil {
+		return fmt.Errorf("inspect host data addresses: %w", err)
+	}
+	if len(addresses) != 0 {
+		return errors.New("host data interface still has addresses")
+	}
+	ipCommand, err := lookPathIP("ip")
+	if err != nil {
+		return fmt.Errorf("inspect host data routes: %w", err)
+	}
+	for _, family := range []string{"-4", "-6"} {
+		routes, err := hostCommandOutput(ctx, ipCommand, family, "route", "show", "table", "all", "dev", networkInterface)
+		if err != nil {
+			return fmt.Errorf("inspect %s host data routes: %w", family, err)
+		}
+		if len(bytes.TrimSpace(routes)) != 0 {
+			return errors.New("host data interface still has routes")
+		}
+	}
+	return nil
+}
+
 // Start brings the cellular interface up, runs a foreground busybox udhcpc
 // whose hook script reports lease events over a FIFO, and returns once the
 // first lease is applied. The session owns the DHCP process and the protected
