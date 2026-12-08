@@ -11,6 +11,7 @@ import {
   type SmsEncodingInfo,
   type SmsThread,
 } from "./smsText";
+import { SUBSCRIPTION_ACCENTS, type ThreadHeaderMeta } from "./smsSubscription";
 import { tf, useI18n } from "../../lib/i18n";
 
 export interface ThreadPanelProps {
@@ -18,6 +19,7 @@ export interface ThreadPanelProps {
   isDesktop: boolean;
   selectedDevice: string;
   activeThread: SmsThread | null;
+  headerMeta: ThreadHeaderMeta;
   canLoadMore: boolean;
   loadingMore: boolean;
   groups: MessageGroup[];
@@ -74,6 +76,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
     isDesktop,
     selectedDevice,
     activeThread,
+    headerMeta,
     canLoadMore,
     loadingMore,
     groups,
@@ -97,12 +100,13 @@ export function ThreadPanel(props: ThreadPanelProps) {
     onMsgPointerEnd,
   } = props;
 
-  const subtitle =
+  const subAccent = headerMeta.subscription
+    ? SUBSCRIPTION_ACCENTS[headerMeta.subscription.accentIndex] ?? SUBSCRIPTION_ACCENTS[0]
+    : null;
+  const fallbackSubtitle =
     selectedDevice === "all"
-      ? activeThread && (activeThread.localPhone || activeThread.lastDeviceName)
-        ? tf("本机：{phone}", { phone: activeThread.localPhone || activeThread.lastDeviceName })
-        : t("全部设备")
-      : tf("设备：{device}", { device: selectedDevice });
+      ? t("全部设备")
+      : tf("设备：{device}", { device: headerMeta.deviceLabel || selectedDevice });
 
   function onComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -125,7 +129,26 @@ export function ThreadPanel(props: ThreadPanelProps) {
               {activeThread?.peer || t("请选择会话")}
             </div>
           </div>
-          <div className="mt-1 text-xs text-gray-400">{subtitle}</div>
+          {activeThread && (headerMeta.subscription || headerMeta.deviceLabel) ? (
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-400">
+              {headerMeta.subscription && subAccent ? (
+                <span
+                  className={cx(
+                    "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium",
+                    subAccent.badge,
+                  )}
+                >
+                  <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", subAccent.dot)} />
+                  <span>{tf("本机：{phone}", { phone: headerMeta.subscription.label })}</span>
+                </span>
+              ) : null}
+              {headerMeta.deviceLabel ? (
+                <span>{tf("设备：{device}", { device: headerMeta.deviceLabel })}</span>
+              ) : null}
+            </div>
+          ) : (
+            <div className="mt-1 text-xs text-gray-400">{fallbackSubtitle}</div>
+          )}
         </div>
         {activeThread ? (
           <div className="flex items-center gap-2">
