@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,48 @@ import (
 	"vocat/internal/developer"
 	"vocat/internal/store"
 )
+
+func TestSMSSettingsUnreadableOTPPolicy(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := developer.AutoDeleteOTP(canceled, database); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reading with a canceled context returned %v", err)
+	}
+
+	policy := store.AppSetting{Key: developer.AutoDeleteOTPKey, Value: json.RawMessage(`{"enabled":true}`)}
+	if err := database.UpsertAppSetting(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{store: database, logger: regionTestLogger(), maxRequestBodyBytes: 4096}
+	get := httptest.NewRecorder()
+	srv.handleSMSSettings(get, httptest.NewRequest(http.MethodGet, "/api/settings/sms", nil))
+	var response struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(get.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	_, hasEnabled := response.Data["auto_delete_otp_enabled"]
+	_, hasTTL := response.Data["auto_delete_otp_ttl_minutes"]
+	if get.Code != http.StatusOK || response.Data["auto_clear_modem_storage"] != true || hasEnabled || hasTTL {
+		t.Fatalf("expected modem settings with unknown OTP settings omitted, got %d %s", get.Code, get.Body)
+	}
+
+	put := httptest.NewRecorder()
+	srv.handleSMSSettings(put, httptest.NewRequest(http.MethodPut, "/api/settings/sms", strings.NewReader(`{"auto_delete_otp_enabled":true}`)))
+	if put.Code != http.StatusInternalServerError {
+		t.Fatalf("enable with unreadable policy returned %d: %s", put.Code, put.Body)
+	}
+	if err := srv.applySMSOtpRetention(ctx); err == nil {
+		t.Fatal("expected pruning to stop on unreadable retention settings")
+	}
+}
 
 func TestSMSSettingsOTPRetentionLifecycle(t *testing.T) {
 	ctx := context.Background()
@@ -83,7 +126,10 @@ func TestSMSSettingsOTPRetentionLifecycle(t *testing.T) {
 		t.Fatalf("PUT status = %d, body = %s", putRec.Code, putRec.Body.String())
 	}
 
-	savedCfg := developer.AutoDeleteOTP(ctx, database)
+	savedCfg, err := developer.AutoDeleteOTP(ctx, database)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !savedCfg.Enabled || savedCfg.TTLMinutes != 30 {
 		t.Fatalf("saved OTP config = %+v, want enabled=true ttl=30", savedCfg)
 	}

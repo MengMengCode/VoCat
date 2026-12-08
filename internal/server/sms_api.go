@@ -25,19 +25,25 @@ type imsSMSController interface {
 }
 
 func (s *Server) smsSettingsPayload(ctx context.Context) map[string]any {
-	otpCfg := developer.AutoDeleteOTP(ctx, s.store)
-	return map[string]any{
-		"auto_clear_modem_storage":    developer.AutoClearModemStorage(ctx, s.store),
-		"auto_delete_otp_enabled":     otpCfg.Enabled,
-		"auto_delete_otp_ttl_minutes": otpCfg.TTLMinutes,
+	payload := map[string]any{"auto_clear_modem_storage": developer.AutoClearModemStorage(ctx, s.store)}
+	otpCfg, err := developer.AutoDeleteOTP(ctx, s.store)
+	if err != nil {
+		s.logger.Warn("failed to read SMS OTP retention settings", "error", err)
+		return payload
 	}
+	payload["auto_delete_otp_enabled"] = otpCfg.Enabled
+	payload["auto_delete_otp_ttl_minutes"] = otpCfg.TTLMinutes
+	return payload
 }
 
 func (s *Server) applySMSOtpRetention(ctx context.Context) error {
 	if s.store == nil {
 		return nil
 	}
-	cfg := developer.AutoDeleteOTP(ctx, s.store)
+	cfg, err := developer.AutoDeleteOTP(ctx, s.store)
+	if err != nil {
+		return err
+	}
 	if !cfg.Enabled {
 		return nil
 	}
@@ -89,11 +95,19 @@ func (s *Server) handleSMSSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		if request.AutoClearModemStorage == nil &&
-			request.AutoDeleteOTPEnabled == nil &&
-			request.AutoDeleteOTPTTLMinutes == nil {
+		updateOTP := request.AutoDeleteOTPEnabled != nil || request.AutoDeleteOTPTTLMinutes != nil
+		if request.AutoClearModemStorage == nil && !updateOTP {
 			writeError(w, http.StatusBadRequest, "invalid_request", "at least one SMS setting field is required")
 			return
+		}
+		var otpCfg developer.AutoDeleteOTPConfig
+		if updateOTP {
+			var err error
+			otpCfg, err = developer.AutoDeleteOTP(r.Context(), s.store)
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
 		}
 		if request.AutoClearModemStorage != nil {
 			if err := developer.SetAutoClearModemStorage(r.Context(), s.store, *request.AutoClearModemStorage); err != nil {
@@ -102,8 +116,7 @@ func (s *Server) handleSMSSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			s.recordAudit(r.Context(), "admin", "settings.sms.auto_clear_modem_storage", "settings", "sms", "success", "modem SMS auto-clear updated")
 		}
-		if request.AutoDeleteOTPEnabled != nil || request.AutoDeleteOTPTTLMinutes != nil {
-			otpCfg := developer.AutoDeleteOTP(r.Context(), s.store)
+		if updateOTP {
 			if request.AutoDeleteOTPEnabled != nil {
 				otpCfg.Enabled = *request.AutoDeleteOTPEnabled
 			}

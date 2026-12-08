@@ -134,30 +134,29 @@ type AutoDeleteOTPConfig struct {
 	TTLMinutes int  `json:"ttl_minutes"`
 }
 
-// AutoDeleteOTP returns the persisted OTP auto-cleanup policy. It defaults to
-// disabled with a 60-minute retention window so upgrades never delete messages
-// unless the administrator explicitly opts in.
-func AutoDeleteOTP(ctx context.Context, database *store.Store) AutoDeleteOTPConfig {
-	cfg := AutoDeleteOTPConfig{
-		Enabled:    false,
-		TTLMinutes: DefaultAutoDeleteOTPTTLMinutes,
-	}
+// AutoDeleteOTP uses the disabled default only when no policy has been saved.
+func AutoDeleteOTP(ctx context.Context, database *store.Store) (AutoDeleteOTPConfig, error) {
 	if database == nil {
-		return cfg
+		return AutoDeleteOTPConfig{}, errors.New("OTP retention settings store is unavailable")
 	}
 	setting, err := database.AppSetting(ctx, AutoDeleteOTPKey)
+	if errors.Is(err, store.ErrNotFound) {
+		return AutoDeleteOTPConfig{TTLMinutes: DefaultAutoDeleteOTPTTLMinutes}, nil
+	}
 	if err != nil {
-		return cfg
+		return AutoDeleteOTPConfig{}, err
 	}
-	var stored AutoDeleteOTPConfig
-	if json.Unmarshal(setting.Value, &stored) != nil {
-		return cfg
+	var stored struct {
+		Enabled    *bool `json:"enabled"`
+		TTLMinutes int   `json:"ttl_minutes"`
 	}
-	cfg.Enabled = stored.Enabled
-	if stored.TTLMinutes >= MinAutoDeleteOTPTTLMinutes && stored.TTLMinutes <= MaxAutoDeleteOTPTTLMinutes {
-		cfg.TTLMinutes = stored.TTLMinutes
+	if err := json.Unmarshal(setting.Value, &stored); err != nil {
+		return AutoDeleteOTPConfig{}, fmt.Errorf("decode OTP retention settings: %w", err)
 	}
-	return cfg
+	if stored.Enabled == nil || stored.TTLMinutes < MinAutoDeleteOTPTTLMinutes || stored.TTLMinutes > MaxAutoDeleteOTPTTLMinutes {
+		return AutoDeleteOTPConfig{}, errors.New("invalid stored OTP retention settings")
+	}
+	return AutoDeleteOTPConfig{Enabled: *stored.Enabled, TTLMinutes: stored.TTLMinutes}, nil
 }
 
 func SetAutoDeleteOTP(ctx context.Context, database *store.Store, cfg AutoDeleteOTPConfig) error {
