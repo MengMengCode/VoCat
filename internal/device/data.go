@@ -409,7 +409,7 @@ func (manager *Manager) setATNetwork(
 		if err != nil {
 			return NetworkResult{}, err
 		}
-		if _, err := manager.command(ctx, client, profile.ActivateCommand(atDataPDPContextID, false)); err != nil {
+		if err := manager.deactivatePDPContext(ctx, client, candidate, profile); err != nil {
 			return NetworkResult{}, err
 		}
 		return NetworkResult{
@@ -453,7 +453,7 @@ func (manager *Manager) setATNetwork(
 	// really refuses to proceed.
 	if response, queryErr := manager.command(ctx, client, "AT+CGACT?"); queryErr == nil &&
 		parsePDPContextActive(response, atDataPDPContextID) {
-		if _, err := manager.command(ctx, client, profile.ActivateCommand(atDataPDPContextID, false)); err != nil {
+		if err := manager.deactivatePDPContext(ctx, client, candidate, profile); err != nil {
 			return NetworkResult{}, err
 		}
 	}
@@ -485,6 +485,12 @@ func (manager *Manager) setATNetwork(
 	if _, err := manager.timedCommand(ctx, client, profile.ActivateCommand(atDataPDPContextID, true), atDataActivateTimeout); err != nil {
 		return NetworkResult{}, err
 	}
+	// Restore the autoconn that deactivatePDPContext clears, only after activation succeeds.
+	if modem.IsML307(candidate) {
+		if _, err := manager.command(ctx, client, `AT+MUECONFIG="autoconn",1`); err != nil {
+			return NetworkResult{}, err
+		}
+	}
 
 	session, err := manager.atHostDataLink.Start(ctx, networkInterface)
 	if err != nil {
@@ -498,7 +504,7 @@ func (manager *Manager) setATNetwork(
 		}
 		rollbackContext, cancelRollback := context.WithTimeout(context.Background(), atDataCleanupTimeout)
 		defer cancelRollback()
-		if _, rollbackErr := manager.command(rollbackContext, client, profile.ActivateCommand(atDataPDPContextID, false)); rollbackErr != nil {
+		if rollbackErr := manager.deactivatePDPContext(rollbackContext, client, candidate, profile); rollbackErr != nil {
 			return NetworkResult{}, fmt.Errorf("start AT host data session: %w (PDP rollback failed: %v)", err, rollbackErr)
 		}
 		return NetworkResult{}, fmt.Errorf("start AT host data session: %w", err)
@@ -569,6 +575,18 @@ func parsePDPContextActive(response modem.Response, cid int) bool {
 		}
 	}
 	return false
+}
+
+// deactivatePDPContext deactivates the data context.
+func (manager *Manager) deactivatePDPContext(ctx context.Context, client modem.Client, candidate modem.Candidate, profile modem.PDPATProfile) error {
+	// With autoconn=1, ML307 redials right after CGACT=0.
+	if modem.IsML307(candidate) {
+		if _, err := manager.command(ctx, client, `AT+MUECONFIG="autoconn",0`); err != nil {
+			return err
+		}
+	}
+	_, err := manager.command(ctx, client, profile.ActivateCommand(atDataPDPContextID, false))
+	return err
 }
 
 func normalizeIPVersion(value string) string {
