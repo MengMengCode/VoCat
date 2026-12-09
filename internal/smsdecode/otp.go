@@ -55,6 +55,10 @@ var excludedPrefixWords = [...]string{
 	"ending in",
 	"ending",
 	"tail",
+	"尾号",
+	"尾號",
+	"尾数",
+	"尾數",
 	"usd",
 	"eur",
 	"gbp",
@@ -194,10 +198,10 @@ func isValidOTPDigitSpan(text string, start, end int) bool {
 		switch next {
 		case '/', '\\', '%', '$', '€', '£', '¥', '฿', ':', '@', '_', '*':
 			return false
-		case '.':
-			// Reject decimal numbers like 1500.00 while allowing sentence-ending periods ("code: 420346. Thank you.").
-			afterDot := end + nextSize
-			if afterDot < len(text) && isASCIIDigit(text[afterDot]) {
+		case '.', ',', '，':
+			// Preserve ordinary punctuation while excluding decimal amounts.
+			afterSeparator := end + nextSize
+			if afterSeparator < len(text) && isASCIIDigit(text[afterSeparator]) {
 				return false
 			}
 		case '-':
