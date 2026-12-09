@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,8 +103,23 @@ func mergeConcatSegment(
 	// out-of-order arrival always rebuilds in sequence order.
 	parts := map[int]string{}
 	decodeErrors := map[string]string{}
+	modemRecords := map[string][]string{}
+	var existingBinary, existingNonText bool
 	if len(existingExtra) > 0 {
 		if existing, derr := decodeJSONObject(existingExtra); derr == nil {
+			existingBinary, _ = existing["concat_has_binary"].(bool)
+			existingEncoding, _ := existing["encoding"].(string)
+			existingNonText = !isSMSRetentionTextEncoding(existingEncoding)
+			if records, ok := existing["concat_modem_records"].(map[string]any); ok {
+				for part, value := range records {
+					recordIDs, _ := value.([]any)
+					for _, raw := range recordIDs {
+						if id, ok := raw.(string); ok {
+							modemRecords[part] = append(modemRecords[part], id)
+						}
+					}
+				}
+			}
 			if storedErrors, ok := existing["concat_decode_errors"].(map[string]any); ok {
 				for key, value := range storedErrors {
 					if text, ok := value.(string); ok && text != "" {
@@ -139,6 +155,16 @@ func mergeConcatSegment(
 	parts[sequence] = segmentBody
 	normalizeCumulativeConcatParts(parts)
 	changed = !maps.Equal(previousParts, parts) || !maps.Equal(previousErrors, decodeErrors)
+	part := strconv.Itoa(sequence)
+	if previousParts[sequence] != parts[sequence] {
+		delete(modemRecords, part)
+	}
+	if modemRecordID, _ := segment["modem_record_id"].(string); isPhysicalModemSMSRecordID(modemRecordID) {
+		if !slices.Contains(modemRecords[part], modemRecordID) {
+			modemRecords[part] = append(modemRecords[part], modemRecordID)
+			changed = true
+		}
+	}
 
 	sequences := make([]int, 0, len(parts))
 	for n := range parts {
@@ -159,6 +185,15 @@ func mergeConcatSegment(
 		"concat_parts":    stored,
 		"concat_received": len(parts),
 		"concat_complete": complete,
+	}
+	if len(modemRecords) > 0 {
+		merged["concat_modem_records"] = modemRecords
+	}
+	segmentEncoding, _ := segment["encoding"].(string)
+	segmentNonText := !isSMSRetentionTextEncoding(segmentEncoding)
+	if existingBinary || existingNonText || segmentNonText {
+		merged["concat_has_binary"] = true
+		changed = changed || (!existingBinary && !existingNonText && segmentNonText)
 	}
 	if len(decodeErrors) > 0 {
 		merged["concat_decode_errors"] = decodeErrors

@@ -137,6 +137,8 @@ export interface SMSStorageUsage {
 
 export interface SMSSettings {
   autoClearModemStorage: boolean;
+  autoDeleteOtpEnabled?: boolean;
+  autoDeleteOtpTtlMinutes?: number;
 }
 
 export interface DeviceListItem {

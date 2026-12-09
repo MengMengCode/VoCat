@@ -24,36 +24,109 @@ type imsSMSController interface {
 	SendSMS(context.Context, string, vowifi.SMSSubmitRequest) (vowifi.SMSSubmitResult, error)
 }
 
+func (s *Server) smsSettingsPayload(ctx context.Context) map[string]any {
+	payload := map[string]any{"auto_clear_modem_storage": developer.AutoClearModemStorage(ctx, s.store)}
+	otpCfg, err := developer.AutoDeleteOTP(ctx, s.store)
+	if err != nil {
+		s.logger.Warn("failed to read SMS OTP retention settings", "error", err)
+		return payload
+	}
+	payload["auto_delete_otp_enabled"] = otpCfg.Enabled
+	payload["auto_delete_otp_ttl_minutes"] = otpCfg.TTLMinutes
+	return payload
+}
+
+func (s *Server) applySMSOtpRetention(ctx context.Context) error {
+	s.smsOtpRetentionMu.Lock()
+	defer s.smsOtpRetentionMu.Unlock()
+	if s.store == nil {
+		return nil
+	}
+	cfg, err := developer.AutoDeleteOTP(ctx, s.store)
+	if err != nil {
+		return err
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(cfg.TTLMinutes) * time.Minute)
+	deleted, err := s.store.PruneExpiredVerificationSMS(ctx, cutoff, smsdecode.IsVerificationCodeSMS)
+	if err != nil {
+		return err
+	}
+	if deleted > 0 {
+		s.logger.Info("expired verification SMS pruned", "count", deleted, "ttl_minutes", cfg.TTLMinutes)
+	}
+	return nil
+}
+
+// StartSMSOtpRetentionLoop prunes expired inbound verification SMS once at
+// startup (when enabled) and periodically on interval until ctx is cancelled.
+func (s *Server) StartSMSOtpRetentionLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	if err := s.applySMSOtpRetention(ctx); err != nil {
+		s.logger.Warn("apply SMS OTP retention failed", "error", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.applySMSOtpRetention(ctx); err != nil {
+				s.logger.Warn("apply SMS OTP retention failed", "error", err)
+			}
+		}
+	}
+}
+
 func (s *Server) handleSMSSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"auto_clear_modem_storage": developer.AutoClearModemStorage(r.Context(), s.store),
-		}})
+		writeJSON(w, http.StatusOK, map[string]any{"data": s.smsSettingsPayload(r.Context())})
 	case http.MethodPut:
-		var request struct {
-			AutoClearModemStorage *bool `json:"auto_clear_modem_storage"`
-		}
-		if err := s.decodeJSON(w, r, &request); err != nil {
+		var patch developer.SMSSettingsPatch
+		if err := s.decodeJSON(w, r, &patch); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		if request.AutoClearModemStorage == nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", "auto_clear_modem_storage is required")
+		if patch.AutoClearModemStorage == nil && !patch.UpdatesOTP() {
+			writeError(w, http.StatusBadRequest, "invalid_request", "at least one SMS setting field is required")
 			return
 		}
-		if err := developer.SetAutoClearModemStorage(r.Context(), s.store, *request.AutoClearModemStorage); err != nil {
-			s.writeStoreError(w, err)
+		if err := s.updateSMSSettings(r.Context(), patch); err != nil {
+			if errors.Is(err, developer.ErrInvalidAutoDeleteOTPTTL) {
+				writeError(w, http.StatusBadRequest, "invalid_otp_retention", err.Error())
+			} else {
+				s.writeStoreError(w, err)
+			}
 			return
 		}
-		s.recordAudit(r.Context(), "admin", "settings.sms.auto_clear_modem_storage", "settings", "sms", "success", "modem SMS auto-clear updated")
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"auto_clear_modem_storage": developer.AutoClearModemStorage(r.Context(), s.store),
-		}})
+		if patch.AutoClearModemStorage != nil {
+			s.recordAudit(r.Context(), "admin", "settings.sms.auto_clear_modem_storage", "settings", "sms", "success", "modem SMS auto-clear updated")
+		}
+		if patch.UpdatesOTP() {
+			s.recordAudit(r.Context(), "admin", "settings.sms.auto_delete_otp", "settings", "sms", "success", "SMS OTP auto-cleanup updated")
+			if err := s.applySMSOtpRetention(r.Context()); err != nil {
+				s.logger.Warn("apply SMS OTP retention failed", "error", err)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": s.smsSettingsPayload(r.Context())})
 	default:
 		w.Header().Set("Allow", "GET, PUT")
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 	}
+}
+
+func (s *Server) updateSMSSettings(ctx context.Context, patch developer.SMSSettingsPatch) error {
+	if patch.UpdatesOTP() {
+		s.smsOtpRetentionMu.Lock()
+		defer s.smsOtpRetentionMu.Unlock()
+	}
+	return developer.UpdateSMSSettings(ctx, s.store, patch)
 }
 
 func (s *Server) routeSMSAPI(w http.ResponseWriter, r *http.Request, cleanPath string) bool {
@@ -767,6 +840,10 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 				direction = "outbound"
 			}
 			messageID := modemSMSMessageID(message, modemIMEI, config.ID, peer, concatSources[modemSMSStorageKey(message)])
+			modemRecordID := ""
+			if strings.TrimSpace(message.RawPDU) != "" {
+				modemRecordID = modemSMSRecordID(message)
+			}
 			metadata := map[string]any{
 				"modem_index":        message.Index,
 				"storage":            message.Storage,
@@ -788,8 +865,11 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 				metadata["service_center_timestamp"] = serviceCenterTimestamp.UTC()
 				metadata["service_center_timestamp_correction"] = timestampCorrection
 			}
+			if message.Concat != nil && message.Concat.Total > 1 && modemRecordID != "" {
+				metadata["modem_record_id"] = modemRecordID
+			}
 			extra, _ := json.Marshal(metadata)
-			saveResult, saveErr := s.store.SaveSMSMessageWithResult(ctx, store.SMSMessage{
+			saveResult, saveErr := s.store.SaveModemSMSMessage(ctx, store.SMSMessage{
 				MessageID:     messageID,
 				DeviceID:      config.ID,
 				ModemIMEI:     modemIMEI,
@@ -806,7 +886,7 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 				DeliveryState: message.DeliveryStatus,
 				Read:          message.StorageStatus == device.SMSStatusReceivedRead,
 				Extra:         extra,
-			})
+			}, modemRecordID)
 			if saveErr != nil {
 				if message.Concat != nil && message.Concat.Total > 1 {
 					concatSafeToClear[messageID] = false
@@ -814,8 +894,17 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 				s.logger.Warn("persist modem SMS failed", "category", "sms", "device_id", config.ID, "raw_error", saveErr)
 				continue
 			}
+			safeToClear := archiveErr == nil && message.DecodeError == "" && strings.TrimSpace(message.Text) != ""
+			if saveResult.Deferred {
+				continue
+			}
+			if saveResult.Suppressed {
+				if autoClear && safeToClear {
+					clearSlots = appendModemSMSSlot(clearSlots, message)
+				}
+				continue
+			}
 			if autoClear {
-				safeToClear := archiveErr == nil && message.DecodeError == "" && strings.TrimSpace(message.Text) != ""
 				if message.Concat != nil && message.Concat.Total > 1 {
 					if _, seen := concatSafeToClear[messageID]; !seen {
 						concatSafeToClear[messageID] = true
@@ -908,14 +997,17 @@ func (s *Server) clearPersistedModemSMS(ctx context.Context, physicalID, configI
 	}
 }
 
-func modemSMSMessageID(message device.SMSMessage, modemIMEI, deviceID, peer, concatSource string) string {
+func modemSMSRecordID(message device.SMSMessage) string {
 	digest := sha256.Sum256([]byte(message.RawPDU))
-	messageID := fmt.Sprintf(
+	return fmt.Sprintf(
 		"modem:%s:%d:%s",
 		message.Storage,
 		message.Index,
 		hex.EncodeToString(digest[:8]),
 	)
+}
+
+func modemSMSMessageID(message device.SMSMessage, modemIMEI, deviceID, peer, concatSource string) string {
 	if message.Concat != nil && message.Concat.Total > 1 {
 		// A segment of a carrier-split long SMS. Address the whole message
 		// with a storage-generation id so SaveSMSMessage folds every segment
@@ -923,12 +1015,12 @@ func modemSMSMessageID(message device.SMSMessage, modemIMEI, deviceID, peer, con
 		// same UDH reference. SM and ME can expose duplicate copies of the same
 		// slots, so the generation uses the first segment index, not storage.
 		source := firstNonEmpty(concatSource, "cellular_at")
-		messageID = store.StableConcatMessageID(
+		return store.StableConcatMessageID(
 			source, modemIMEI, deviceID, peer,
 			message.Concat.Reference, message.Concat.Total,
 		)
 	}
-	return messageID
+	return modemSMSRecordID(message)
 }
 
 type smsSubscriptionIdentity struct {
