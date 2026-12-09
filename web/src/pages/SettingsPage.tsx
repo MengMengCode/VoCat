@@ -36,6 +36,7 @@ import { HTTPSCard } from "../components/settings/HTTPSCard";
 import { DeviceQuotaCard } from "../components/settings/DeviceQuotaCard";
 import { SMSRateLimitCard } from "../components/settings/SMSRateLimitCard";
 import { SMSAutoClearCard } from "../components/settings/SMSAutoClearCard";
+import { SMSOtpCleanupCard } from "../components/settings/SMSOtpCleanupCard";
 
 import { VoWiFiMTUCard } from "../components/settings/VoWiFiMTUCard";
 
@@ -56,6 +57,15 @@ const NOTIFY_TABS = [
 const EMPTY_SYSTEM_INFO: SystemInfo = { version: "", buildTime: "", config: "" };
 
 const EMPTY_SECURITY: NetworkAccessForm = { mode: "internal", allowedCidrs: [], trustProxyHeaders: false };
+
+function parseSMSOtpSettings({ autoDeleteOtpEnabled: enabled, autoDeleteOtpTtlMinutes: ttlMinutes }: SMSSettings) {
+  if (typeof enabled !== "boolean" || typeof ttlMinutes !== "number" ||
+      !Number.isInteger(ttlMinutes) || ttlMinutes < 5 || ttlMinutes > 43200) {
+    return null;
+  }
+  return { enabled, ttlMinutes };
+}
+
 export default function SettingsPage() {
   const { refresh } = useAuth();
   const { t, lang } = useI18n();
@@ -148,8 +158,11 @@ export default function SettingsPage() {
   const [loadingTokens, setLoadingTokens] = useState(false);
   const [revokingToken, setRevokingToken] = useState<string | null>(null);
   const [smsAutoClear, setSMSAutoClear] = useState(true);
-  const [loadingSMSSettings, setLoadingSMSSettings] = useState(false);
+  const [smsOtpSettings, setSMSOtpSettings] = useState<ReturnType<typeof parseSMSOtpSettings>>(null);
+  const [loadingSMSSettings, setLoadingSMSSettings] = useState(true);
+  const smsSettingsReadPending = useRef(false);
   const [savingSMSSettings, setSavingSMSSettings] = useState(false);
+  const [savingSMSOtp, setSavingSMSOtp] = useState(false);
 
   const updateChannel = useCallback(<K extends keyof NotifyForms>(key: K, patch: Partial<NotifyForms[K]>) => {
     setForms((prev) => ({ ...prev, [key]: { ...prev[key], ...patch } }));
@@ -242,13 +255,18 @@ export default function SettingsPage() {
   }, []);
 
   const fetchSMSSettings = useCallback(async () => {
+    if (smsSettingsReadPending.current) return;
+    smsSettingsReadPending.current = true;
     setLoadingSMSSettings(true);
+    setSMSOtpSettings(null);
     try {
       const data = await api<SMSSettings>("/settings/sms");
       setSMSAutoClear(data.autoClearModemStorage !== false);
+      setSMSOtpSettings(parseSMSOtpSettings(data));
     } catch {
       message.error(t("短信存储设置加载失败"));
     } finally {
+      smsSettingsReadPending.current = false;
       setLoadingSMSSettings(false);
     }
   }, [t]);
@@ -372,6 +390,33 @@ export default function SettingsPage() {
       setSavingSMSSettings(false);
     }
   }, [t]);
+
+  const onUpdateSMSOtpCleanup = useCallback(async (patch: { enabled?: boolean; ttlMinutes?: number }) => {
+    if (!smsOtpSettings || loadingSMSSettings || savingSMSOtp) return;
+    setSavingSMSOtp(true);
+    try {
+      const body: Record<string, unknown> = {};
+      if (patch.enabled !== undefined) body.autoDeleteOtpEnabled = patch.enabled;
+      if (patch.ttlMinutes !== undefined) body.autoDeleteOtpTtlMinutes = patch.ttlMinutes;
+      const data = await api<SMSSettings>("/settings/sms", { method: "PUT", body });
+      const saved = parseSMSOtpSettings(data);
+      setSMSOtpSettings(saved);
+      if (!saved) {
+        message.error(t("短信存储设置加载失败"));
+        return;
+      }
+      if (patch.enabled !== undefined) {
+        message.success(patch.enabled ? t("已开启验证码短信自动清理") : t("已关闭验证码短信自动清理"));
+      } else {
+        message.success(t("验证码保留时长已保存"));
+      }
+    } catch (error) {
+      setSMSOtpSettings(null);
+      message.error(apiMessage(error) || t("短信存储设置保存失败"));
+    } finally {
+      setSavingSMSOtp(false);
+    }
+  }, [smsOtpSettings, loadingSMSSettings, savingSMSOtp, t]);
 
   const onSaveSecurity = useCallback(async () => {
     setSavingSecurity(true);
@@ -797,6 +842,14 @@ export default function SettingsPage() {
           loading={loadingSMSSettings}
           saving={savingSMSSettings}
           onToggle={onToggleSMSAutoClear}
+        />
+        <SMSOtpCleanupCard
+          settings={smsOtpSettings}
+          loading={loadingSMSSettings}
+          saving={savingSMSOtp}
+          onRetry={fetchSMSSettings}
+          onToggle={(enabled) => void onUpdateSMSOtpCleanup({ enabled })}
+          onTtlChange={(ttlMinutes) => void onUpdateSMSOtpCleanup({ ttlMinutes })}
         />
 
         {systemInfo.developer ? (

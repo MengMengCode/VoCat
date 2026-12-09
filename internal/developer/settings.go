@@ -27,10 +27,15 @@ const (
 	DeviceLimitSettingKey    = "developer.device_limit"
 	SMSHourlyLimitKey        = "developer.sms_hourly_limit"
 	AutoClearModemStorageKey = "sms.auto_clear_modem_storage"
+	AutoDeleteOTPKey         = "sms.auto_delete_otp"
 	DefaultDeviceLimit       = 5
 	MaxDeviceLimit           = 10
 	DefaultSMSHourlyLimit    = 10
 	MaxSMSHourlyLimit        = 20
+
+	DefaultAutoDeleteOTPTTLMinutes = 60
+	MinAutoDeleteOTPTTLMinutes     = 5
+	MaxAutoDeleteOTPTTLMinutes     = 43200
 )
 
 func DeviceLimit(ctx context.Context, database *store.Store, enabled bool) int {
@@ -115,11 +120,102 @@ func AutoClearModemStorage(ctx context.Context, database *store.Store) bool {
 }
 
 func SetAutoClearModemStorage(ctx context.Context, database *store.Store, enabled bool) error {
-	value, err := json.Marshal(map[string]bool{"enabled": enabled})
+	setting, err := autoClearModemStorageSetting(enabled)
 	if err != nil {
 		return err
 	}
-	return database.UpsertAppSetting(ctx, store.AppSetting{Key: AutoClearModemStorageKey, Value: value})
+	return database.UpsertAppSetting(ctx, setting)
+}
+
+func autoClearModemStorageSetting(enabled bool) (store.AppSetting, error) {
+	value, err := json.Marshal(map[string]bool{"enabled": enabled})
+	return store.AppSetting{Key: AutoClearModemStorageKey, Value: value}, err
+}
+
+// AutoDeleteOTPConfig controls delayed background pruning of inbound one-time
+// numeric verification SMS from SQLite history.
+type AutoDeleteOTPConfig struct {
+	Enabled    bool `json:"enabled"`
+	TTLMinutes int  `json:"ttl_minutes"`
+}
+
+// AutoDeleteOTP uses the disabled default only when no policy has been saved.
+func AutoDeleteOTP(ctx context.Context, database *store.Store) (AutoDeleteOTPConfig, error) {
+	if database == nil {
+		return AutoDeleteOTPConfig{}, errors.New("OTP retention settings store is unavailable")
+	}
+	return decodeAutoDeleteOTP(database.AppSetting(ctx, AutoDeleteOTPKey))
+}
+
+func decodeAutoDeleteOTP(setting store.AppSetting, err error) (AutoDeleteOTPConfig, error) {
+	if errors.Is(err, store.ErrNotFound) {
+		return AutoDeleteOTPConfig{TTLMinutes: DefaultAutoDeleteOTPTTLMinutes}, nil
+	}
+	if err != nil {
+		return AutoDeleteOTPConfig{}, err
+	}
+	var stored struct {
+		Enabled    *bool `json:"enabled"`
+		TTLMinutes int   `json:"ttl_minutes"`
+	}
+	if err := json.Unmarshal(setting.Value, &stored); err != nil {
+		return AutoDeleteOTPConfig{}, fmt.Errorf("decode OTP retention settings: %w", err)
+	}
+	if stored.Enabled == nil || stored.TTLMinutes < MinAutoDeleteOTPTTLMinutes || stored.TTLMinutes > MaxAutoDeleteOTPTTLMinutes {
+		return AutoDeleteOTPConfig{}, errors.New("invalid stored OTP retention settings")
+	}
+	return AutoDeleteOTPConfig{Enabled: *stored.Enabled, TTLMinutes: stored.TTLMinutes}, nil
+}
+
+var ErrInvalidAutoDeleteOTPTTL = fmt.Errorf(
+	"OTP retention TTL must be between %d and %d minutes",
+	MinAutoDeleteOTPTTLMinutes,
+	MaxAutoDeleteOTPTTLMinutes,
+)
+
+type SMSSettingsPatch struct {
+	AutoClearModemStorage   *bool `json:"auto_clear_modem_storage"`
+	AutoDeleteOTPEnabled    *bool `json:"auto_delete_otp_enabled"`
+	AutoDeleteOTPTTLMinutes *int  `json:"auto_delete_otp_ttl_minutes"`
+}
+
+func (patch SMSSettingsPatch) UpdatesOTP() bool {
+	return patch.AutoDeleteOTPEnabled != nil || patch.AutoDeleteOTPTTLMinutes != nil
+}
+
+func UpdateSMSSettings(ctx context.Context, database *store.Store, patch SMSSettingsPatch) error {
+	if ttl := patch.AutoDeleteOTPTTLMinutes; ttl != nil &&
+		(*ttl < MinAutoDeleteOTPTTLMinutes || *ttl > MaxAutoDeleteOTPTTLMinutes) {
+		return ErrInvalidAutoDeleteOTPTTL
+	}
+	return database.UpdateAppSettings(ctx, func(read func(string) (store.AppSetting, error)) ([]store.AppSetting, error) {
+		var values []store.AppSetting
+		if patch.AutoClearModemStorage != nil {
+			setting, err := autoClearModemStorageSetting(*patch.AutoClearModemStorage)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, setting)
+		}
+		if patch.UpdatesOTP() {
+			policy, err := decodeAutoDeleteOTP(read(AutoDeleteOTPKey))
+			if err != nil {
+				return nil, err
+			}
+			if patch.AutoDeleteOTPEnabled != nil {
+				policy.Enabled = *patch.AutoDeleteOTPEnabled
+			}
+			if patch.AutoDeleteOTPTTLMinutes != nil {
+				policy.TTLMinutes = *patch.AutoDeleteOTPTTLMinutes
+			}
+			value, err := json.Marshal(policy)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, store.AppSetting{Key: AutoDeleteOTPKey, Value: value})
+		}
+		return values, nil
+	})
 }
 
 // ResetExperimental restores every mutable developer-only setting. It is

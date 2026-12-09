@@ -599,6 +599,16 @@ func migrationStatements(version int) []string {
 		return []string{
 			`ALTER TABLE sessions ADD COLUMN secure_cookies INTEGER NOT NULL DEFAULT 0 CHECK (secure_cookies IN (0, 1))`,
 		}
+	case 31:
+		return []string{
+			`CREATE TABLE IF NOT EXISTS sms_pruned_modem_records (
+				hardware_key TEXT NOT NULL,
+				modem_record_id TEXT NOT NULL,
+				iccid TEXT NOT NULL,
+				imsi TEXT NOT NULL,
+				PRIMARY KEY (hardware_key, modem_record_id, iccid, imsi)
+			) WITHOUT ROWID`,
+		}
 	default:
 		return nil
 	}

@@ -27,8 +27,10 @@ func (s *Store) SaveSMSMessage(ctx context.Context, value SMSMessage) (SMSMessag
 // save created its current row. Inserted is false for an idempotent modem
 // rescan that only finds or updates an existing row.
 type SMSMessageSaveResult struct {
-	Message  SMSMessage
-	Inserted bool
+	Message    SMSMessage
+	Inserted   bool
+	Suppressed bool // a modem record was already pruned from the inbox
+	Deferred   bool // SIM identity is needed to decide whether the record was pruned
 }
 
 // SaveSMSMessageWithResult is SaveSMSMessage with an atomic insertion signal.
@@ -37,11 +39,47 @@ type SMSMessageSaveResult struct {
 // concatenated-message rescans can legitimately retain equal timestamps.
 // Every new row also wakes SMSInserted consumers.
 func (s *Store) SaveSMSMessageWithResult(ctx context.Context, value SMSMessage) (SMSMessageSaveResult, error) {
+	return s.saveSMSMessageWithResult(ctx, value, "")
+}
+
+// SaveModemSMSMessage saves a physical modem record unless retention has
+// already removed that exact record from the inbox.
+func (s *Store) SaveModemSMSMessage(ctx context.Context, value SMSMessage, modemRecordID string) (SMSMessageSaveResult, error) {
+	if (value.Direction != "inbound" && value.Direction != "received") || !isPhysicalModemSMSRecordID(modemRecordID) {
+		modemRecordID = ""
+	}
+	return s.saveSMSMessageWithResult(ctx, value, modemRecordID)
+}
+
+func (s *Store) saveSMSMessageWithResult(ctx context.Context, value SMSMessage, modemRecordID string) (SMSMessageSaveResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SMSMessageSaveResult{}, fmt.Errorf("begin SMS update: %w", err)
 	}
 	defer tx.Rollback()
+	if modemRecordID != "" {
+		iccid, imsi := strings.TrimSpace(value.ICCID), strings.TrimSpace(value.IMSI)
+		onSIM := modemRecordOnSIM(modemRecordID)
+		unknownSIM := onSIM && iccid == "" && imsi == ""
+		var suppressed bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM sms_pruned_modem_records
+			WHERE hardware_key IN (@hardware, @fallback) AND modem_record_id = @record
+				AND (@ignore_subscription OR (iccid <> '' AND iccid = @iccid)
+					OR ((iccid = '' OR @iccid = '') AND imsi <> '' AND imsi = @imsi))
+		)`, sql.Named("hardware", smsHardwareKey(value.ModemIMEI, value.DeviceID)),
+			sql.Named("fallback", smsHardwareKey("", value.DeviceID)), sql.Named("record", modemRecordID),
+			sql.Named("ignore_subscription", !onSIM || unknownSIM), sql.Named("iccid", iccid), sql.Named("imsi", imsi)).Scan(&suppressed)
+		if err != nil {
+			return SMSMessageSaveResult{}, fmt.Errorf("check pruned modem SMS: %w", err)
+		}
+		if suppressed {
+			if unknownSIM {
+				return SMSMessageSaveResult{Deferred: true}, nil
+			}
+			return SMSMessageSaveResult{Suppressed: true}, nil
+		}
+	}
 	var previousMaxID int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM sms_messages`).Scan(&previousMaxID); err != nil {
 		return SMSMessageSaveResult{}, fmt.Errorf("read SMS insertion cursor: %w", err)
