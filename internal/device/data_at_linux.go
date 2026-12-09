@@ -41,7 +41,7 @@ func newATHostDataLink() atHostDataLink {
 type linuxATHostDataLink struct{}
 
 func (link *linuxATHostDataLink) EnsureDisabled(ctx context.Context, networkInterface string) error {
-	iface, err := net.InterfaceByName(networkInterface)
+	iface, err := findATHostInterface(networkInterface)
 	if err != nil {
 		return fmt.Errorf("inspect host data interface: %w", err)
 	}
@@ -55,9 +55,12 @@ func (link *linuxATHostDataLink) EnsureDisabled(ctx context.Context, networkInte
 	// Bringing the link down prevents a stale address or a later DHCP/IPv6
 	// lease from carrying host traffic over a retained modem bearer.
 	if result, err := hostCommandOutput(ctx, ipCommand, "link", "set", "dev", networkInterface, "down"); err != nil {
+		if missingATHostInterface(ctx, result, err) {
+			return errATHostInterfaceAbsent
+		}
 		return fmt.Errorf("disable host data interface: %w: %s", err, strings.TrimSpace(string(result)))
 	}
-	iface, err = net.InterfaceByName(networkInterface)
+	iface, err = findATHostInterface(networkInterface)
 	if err != nil {
 		return fmt.Errorf("verify host data interface: %w", err)
 	}
@@ -65,6 +68,19 @@ func (link *linuxATHostDataLink) EnsureDisabled(ctx context.Context, networkInte
 		return errors.New("host data interface is still up")
 	}
 	return nil
+}
+
+func findATHostInterface(name string) (*net.Interface, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	for _, iface := range interfaces {
+		if iface.Name == name {
+			return &iface, nil
+		}
+	}
+	return nil, errATHostInterfaceAbsent
 }
 
 // Start brings the cellular interface up, runs a foreground busybox udhcpc

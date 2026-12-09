@@ -134,6 +134,7 @@ func TestEC20DisableThenEnableWithRetainedBearer(t *testing.T) {
 		wantSuccess      bool
 	}{
 		{name: "matching profile", requestAPN: "internet", wantSuccess: true},
+		{name: "automatic APN", wantSuccess: true},
 		{name: "changed APN", requestAPN: "another-apn"},
 		{name: "host lease fails", requestAPN: "internet", leaseError: errors.New("DHCP failed")},
 	} {
@@ -159,10 +160,56 @@ func TestEC20DisableThenEnableWithRetainedBearer(t *testing.T) {
 			if tc.leaseError != nil && !errors.Is(err, tc.leaseError) {
 				t.Fatalf("enable returned %v, want host lease error", err)
 			}
-			if started := len(link.startedInterfaces()); (started == 1) != (tc.requestAPN == "internet") {
+			if started := len(link.startedInterfaces()); (started == 1) != (tc.wantSuccess || tc.leaseError != nil) {
 				t.Fatalf("host lease attempts = %d", started)
 			}
 			client.assertDone(t)
 		})
 	}
+}
+
+func TestEC20ReusesKnownAuthenticatedBearer(t *testing.T) {
+	client := &transcriptClient{steps: []clientStep{
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,0")},
+		{command: `AT+CGDCONT=1,"IP","internet"`, response: okResponse()},
+		{command: `AT+CGAUTH=1,1,"subscriber","sample-password"`, response: okResponse()},
+		{command: "AT+CGATT=1", response: okResponse()},
+		{command: "AT+CGACT=1,1", response: okResponse()},
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,5")},
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,5")},
+		{command: "AT+CGDCONT?", response: okResponse(`+CGDCONT: 1,"IP","internet"`)},
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,5")},
+	}}
+	link := &checkedDisabledATLink{}
+	manager, id := newEC20DisableTestManager(t, client, link)
+	ctx := context.Background()
+	req := NetworkRequest{Backend: "at", Enabled: true, APN: "internet", Authentication: "PAP", Username: "subscriber", Password: "sample-password"}
+	if _, err := manager.SetNetwork(ctx, id, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetNetwork(ctx, id, NetworkRequest{Backend: "at"}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := manager.SetNetwork(ctx, id, req); err != nil || !result.Enabled {
+		t.Fatalf("re-enable = %+v, %v", result, err)
+	}
+	req.Password = "different-password"
+	if _, err := manager.SetNetwork(ctx, id, req); err == nil {
+		t.Fatal("reused bearer with changed credentials")
+	}
+	client.assertDone(t)
+}
+
+func TestEC20DisableWithAbsentHostInterfaceFallsBackToModem(t *testing.T) {
+	client := &transcriptClient{steps: []clientStep{
+		{command: "AT+CGACT=0,1", response: okResponse()},
+	}}
+	manager, id := newEC20DisableTestManager(t, client, &checkedDisabledATLink{verifyErr: errATHostInterfaceAbsent})
+	if _, err := manager.SetNetwork(context.Background(), id, NetworkRequest{Backend: "at"}); err != nil {
+		t.Fatal(err)
+	}
+	client.assertDone(t)
 }

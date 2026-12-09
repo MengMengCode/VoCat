@@ -375,7 +375,11 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 	initialSnapshot := automaticTaskEnvironmentSnapshot{config: config, policy: initialPolicy}
 
 	var initialAID string
-	if info, infoErr := s.devices.ESIMListProfiles(ctx, physicalID); infoErr == nil {
+	info, infoErr := s.devices.ESIMListProfiles(ctx, physicalID)
+	if task.RevertProfile && infoErr != nil {
+		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify original eSIM profile in profile list: %w", infoErr)
+	}
+	if infoErr == nil {
 		foundOriginal := false
 		for _, p := range info.Profiles {
 			if strings.EqualFold(strings.TrimSpace(p.ICCID), initialICCID) {

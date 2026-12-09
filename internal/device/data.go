@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
@@ -38,6 +39,13 @@ type atHostDataSession interface {
 
 type atHostDataDisabledChecker interface {
 	EnsureDisabled(context.Context, string) error
+}
+
+var errATHostInterfaceAbsent = errors.New("AT host data interface is absent")
+
+type atBearerConfiguration struct {
+	apn  string
+	auth [sha256.Size]byte
 }
 
 // atHostDataLink starts a host-side lease on a cellular network interface.
@@ -306,6 +314,7 @@ func (manager *Manager) SetNetwork(
 		// installed. Both backends hold dataMu until the previous owner has
 		// finished cleanup and the replacement setup has completed.
 		state.dataBackend = "qmi"
+		state.atBearerConfig = nil
 		if err := manager.closeATHostSessionLocked(state); err != nil {
 			return NetworkResult{}, err
 		}
@@ -413,7 +422,7 @@ func (manager *Manager) setATNetwork(
 		if err != nil {
 			return NetworkResult{}, err
 		}
-		if detail, err := manager.ec20DisabledHostData(ctx, client, candidate); err != nil {
+		if detail, err := manager.ec20DisabledHostData(ctx, state, client, candidate); err != nil {
 			return NetworkResult{}, err
 		} else if detail != "" {
 			return NetworkResult{Enabled: false, Backend: "at", Interface: networkInterface,
@@ -422,6 +431,7 @@ func (manager *Manager) setATNetwork(
 		if err := manager.deactivatePDPContext(ctx, client, candidate, profile); err != nil {
 			return NetworkResult{}, err
 		}
+		state.atBearerConfig = nil
 		return NetworkResult{
 			Enabled:   false,
 			Backend:   "at",
@@ -456,6 +466,7 @@ func (manager *Manager) setATNetwork(
 		return NetworkResult{}, err
 	}
 
+	auth := sha256.Sum256([]byte(authentication + "\x00" + username + "\x00" + password))
 	// 3GPP forbids reconfiguring an active context, and modems such as the
 	// ZXIC platform auto-activates a default PDN on context 1. Probe the state and
 	// deactivate first so CGDCONT always sees an inactive context. A failed
@@ -474,8 +485,13 @@ func (manager *Manager) setATNetwork(
 					return NetworkResult{}, err
 				}
 				if registered {
-					if authentication != "NONE" || username != "" || password != "" {
+					configured := state.atBearerConfig
+					authRequested := authentication != "NONE" || username != "" || password != ""
+					if (configured == nil && authRequested) || (configured != nil && configured.auth != auth) {
 						return NetworkResult{}, errors.New("cannot verify credentials for the retained LTE bearer")
+					}
+					if apn == "" && configured != nil && configured.apn != "" {
+						return NetworkResult{}, errors.New("retained LTE bearer has an explicitly configured APN; re-register to switch to automatic APN")
 					}
 					match, err := manager.retainedPDPMatches(ctx, client, apn, ipVersion)
 					if err != nil {
@@ -493,6 +509,7 @@ func (manager *Manager) setATNetwork(
 		}
 	}
 
+	state.atBearerConfig = nil
 	contextCommand, err := profile.ConfigureContextCommand(atDataPDPContextID, ipVersion, apn)
 	if err != nil {
 		return NetworkResult{}, err
@@ -520,6 +537,9 @@ func (manager *Manager) setATNetwork(
 	if _, err := manager.timedCommand(ctx, client, profile.ActivateCommand(atDataPDPContextID, true), atDataActivateTimeout); err != nil {
 		return NetworkResult{}, err
 	}
+	if manager.supportsRetainedATBearer(candidate) {
+		state.atBearerConfig = &atBearerConfiguration{apn: apn, auth: auth}
+	}
 	// Restore the autoconn that deactivatePDPContext clears, only after activation succeeds.
 	if modem.IsML307(candidate) {
 		if _, err := manager.command(ctx, client, `AT+MUECONFIG="autoconn",1`); err != nil {
@@ -545,6 +565,7 @@ func (manager *Manager) startATHostLease(ctx context.Context, state *managedDevi
 		if retained {
 			return NetworkResult{}, fmt.Errorf("start AT host data session: %w", err)
 		}
+		state.atBearerConfig = nil
 		rollbackContext, cancelRollback := context.WithTimeout(context.Background(), atDataCleanupTimeout)
 		defer cancelRollback()
 		if rollbackErr := manager.deactivatePDPContext(rollbackContext, client, candidate, state.atProfile.PDP); rollbackErr != nil {
@@ -575,12 +596,15 @@ func (manager *Manager) supportsRetainedATBearer(candidate modem.Candidate) bool
 		strings.TrimSpace(candidate.NetworkInterface) != ""
 }
 
-func (manager *Manager) ec20DisabledHostData(ctx context.Context, client modem.Client, candidate modem.Candidate) (string, error) {
+func (manager *Manager) ec20DisabledHostData(ctx context.Context, state *managedDevice, client modem.Client, candidate modem.Candidate) (string, error) {
 	if !manager.supportsRetainedATBearer(candidate) {
 		return "", nil
 	}
 	checker := manager.atHostDataLink.(atHostDataDisabledChecker)
 	if err := checker.EnsureDisabled(ctx, strings.TrimSpace(candidate.NetworkInterface)); err != nil {
+		if errors.Is(err, errATHostInterfaceAbsent) {
+			return "", nil
+		}
 		return "", fmt.Errorf("disable EC20 host data: %w", err)
 	}
 	response, err := manager.command(ctx, client, "AT+CGACT?")
@@ -592,6 +616,7 @@ func (manager *Manager) ec20DisabledHostData(ctx context.Context, client modem.C
 		return "", err
 	}
 	if !active {
+		state.atBearerConfig = nil
 		return "Host data disabled; PDP context already inactive", nil
 	}
 	if count != 1 {
@@ -663,7 +688,8 @@ func (manager *Manager) retainedPDPMatches(ctx context.Context, client modem.Cli
 			return false, errors.New("invalid retained PDP context definition")
 		}
 		found = true
-		matches = normalizeIPVersion(version) == ipVersion && strings.EqualFold(configuredAPN, apn)
+		// An automatic request leaves the APN to the modem/operator.
+		matches = normalizeIPVersion(version) == ipVersion && (apn == "" || strings.EqualFold(configuredAPN, apn))
 	}
 	return matches, nil
 }
@@ -721,6 +747,7 @@ func (manager *Manager) closeATHostSessionLocked(state *managedDevice) error {
 // cannot race a live lease teardown. Session.Close never takes dataMu, so
 // holding it here cannot deadlock (the process stop is bounded internally).
 func invalidateNetworkSessions(state *managedDevice, candidate modem.Candidate) error {
+	state.atBearerConfig = nil
 	invalidateQMINetworkSession(state, candidate)
 	if state.atHostSession != nil {
 		cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), atDataCleanupTimeout)

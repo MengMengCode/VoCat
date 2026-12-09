@@ -15,11 +15,20 @@ type unsafeRevertController struct {
 	wrongCard   bool
 	failFlight  bool
 	failForward bool
+	failList    bool
 	recovering  bool
 	waited      bool
 }
 
 var errLostForwardReply = errors.New("switch response lost after activating task profile")
+var errProfileListUnavailable = errors.New("profile list unavailable")
+
+func (c *unsafeRevertController) ESIMListProfiles(ctx context.Context, id string) (device.EsimInfo, error) {
+	if c.failList {
+		return device.EsimInfo{}, errProfileListUnavailable
+	}
+	return c.revertTestController.ESIMListProfiles(ctx, id)
+}
 
 func (c *unsafeRevertController) SetFlight(ctx context.Context, id string, enabled bool) (device.FlightResult, error) {
 	if c.recovering {
@@ -100,6 +109,29 @@ func TestAutomaticTaskDoesNotSwitchWithoutOriginalICCID(t *testing.T) {
 	}, func(string) {})
 	if err == nil || len(ctrl.switches) != 0 || len(ctrl.actions) != 1 || ctrl.actions[0] != "refresh" {
 		t.Fatalf("expected a preflight failure without touching modem: err=%v, switches=%v, actions=%v", err, ctrl.switches, ctrl.actions)
+	}
+}
+
+func TestAutomaticTaskDoesNotSwitchWithoutOriginalProfileList(t *testing.T) {
+	s := blockedRegionServer(t, "310260123456789")
+	ctrl := &unsafeRevertController{failList: true, revertTestController: revertTestController{
+		currentICCID: "card-initial",
+		fakeDeviceController: fakeDeviceController{entry: device.Device{
+			ID: "dev1", Discovered: true, Snapshot: &device.Snapshot{ICCID: "card-initial"},
+		}},
+	}}
+	s.devices = ctrl
+	ctx := context.Background()
+	if err := s.store.UpsertDevice(ctx, store.Device{ID: "dev1", Name: "Modem", NetworkEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.executeAutomaticTask(ctx, store.AutomaticTask{
+		DeviceID: "dev1", ProfileICCID: "card-task", TaskType: "cellular_attach",
+		Environment: "cellular", RevertProfile: true,
+	}, func(string) {})
+	if !errors.Is(err, errProfileListUnavailable) || len(ctrl.switches) != 0 ||
+		len(ctrl.actions) != 1 || ctrl.actions[0] != "refresh" {
+		t.Fatalf("expected a profile-list failure without touching modem: err=%v, switches=%v, actions=%v", err, ctrl.switches, ctrl.actions)
 	}
 }
 
