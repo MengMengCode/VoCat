@@ -27,8 +27,10 @@ func (s *Store) SaveSMSMessage(ctx context.Context, value SMSMessage) (SMSMessag
 // save created its current row. Inserted is false for an idempotent modem
 // rescan that only finds or updates an existing row.
 type SMSMessageSaveResult struct {
-	Message  SMSMessage
-	Inserted bool
+	Message    SMSMessage
+	Inserted   bool
+	Suppressed bool // a modem record was already pruned from the inbox
+	Deferred   bool // SIM identity is needed to decide whether the record was pruned
 }
 
 // SaveSMSMessageWithResult is SaveSMSMessage with an atomic insertion signal.
@@ -37,11 +39,47 @@ type SMSMessageSaveResult struct {
 // concatenated-message rescans can legitimately retain equal timestamps.
 // Every new row also wakes SMSInserted consumers.
 func (s *Store) SaveSMSMessageWithResult(ctx context.Context, value SMSMessage) (SMSMessageSaveResult, error) {
+	return s.saveSMSMessageWithResult(ctx, value, "")
+}
+
+// SaveModemSMSMessage saves a physical modem record unless retention has
+// already removed that exact record from the inbox.
+func (s *Store) SaveModemSMSMessage(ctx context.Context, value SMSMessage, modemRecordID string) (SMSMessageSaveResult, error) {
+	if (value.Direction != "inbound" && value.Direction != "received") || !isPhysicalModemSMSRecordID(modemRecordID) {
+		modemRecordID = ""
+	}
+	return s.saveSMSMessageWithResult(ctx, value, modemRecordID)
+}
+
+func (s *Store) saveSMSMessageWithResult(ctx context.Context, value SMSMessage, modemRecordID string) (SMSMessageSaveResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SMSMessageSaveResult{}, fmt.Errorf("begin SMS update: %w", err)
 	}
 	defer tx.Rollback()
+	if modemRecordID != "" {
+		iccid, imsi := strings.TrimSpace(value.ICCID), strings.TrimSpace(value.IMSI)
+		onSIM := modemRecordOnSIM(modemRecordID)
+		unknownSIM := onSIM && iccid == "" && imsi == ""
+		var suppressed bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM sms_pruned_modem_records
+			WHERE hardware_key IN (@hardware, @fallback) AND modem_record_id = @record
+				AND (@ignore_subscription OR (iccid <> '' AND iccid = @iccid)
+					OR ((iccid = '' OR @iccid = '') AND imsi <> '' AND imsi = @imsi))
+		)`, sql.Named("hardware", smsHardwareKey(value.ModemIMEI, value.DeviceID)),
+			sql.Named("fallback", smsHardwareKey("", value.DeviceID)), sql.Named("record", modemRecordID),
+			sql.Named("ignore_subscription", !onSIM || unknownSIM), sql.Named("iccid", iccid), sql.Named("imsi", imsi)).Scan(&suppressed)
+		if err != nil {
+			return SMSMessageSaveResult{}, fmt.Errorf("check pruned modem SMS: %w", err)
+		}
+		if suppressed {
+			if unknownSIM {
+				return SMSMessageSaveResult{Deferred: true}, nil
+			}
+			return SMSMessageSaveResult{Suppressed: true}, nil
+		}
+	}
 	var previousMaxID int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM sms_messages`).Scan(&previousMaxID); err != nil {
 		return SMSMessageSaveResult{}, fmt.Errorf("read SMS insertion cursor: %w", err)
@@ -613,84 +651,6 @@ func (s *Store) DeleteSMSMessage(ctx context.Context, id int64) error {
 		return fmt.Errorf("delete SMS %d: %w", id, err)
 	}
 	return requireAffected(result)
-}
-
-// PruneExpiredVerificationSMS deletes completed, cleanly decoded inbound SMS
-// messages whose effective age — measured from MAX(message_time, created_at) so
-// delayed modem syncs always remain visible and pushable for the full retention
-// window — is at or before cutoff and whose body matches isOTP.
-func (s *Store) PruneExpiredVerificationSMS(
-	ctx context.Context,
-	cutoff time.Time,
-	isOTP func(body string) bool,
-) (int64, error) {
-	if isOTP == nil {
-		return 0, nil
-	}
-	cutoffUnix := cutoff.UTC().Unix()
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, message_id, body, extra_json
-		FROM sms_messages
-		WHERE direction IN ('inbound', 'received')
-			AND MAX(message_time, created_at) <= ?
-		ORDER BY id ASC
-	`, cutoffUnix)
-	if err != nil {
-		return 0, fmt.Errorf("query candidate OTP SMS for pruning: %w", err)
-	}
-
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		var messageID, body, extraRaw string
-		if scanErr := rows.Scan(&id, &messageID, &body, &extraRaw); scanErr != nil {
-			_ = rows.Close()
-			return 0, fmt.Errorf("scan candidate OTP SMS: %w", scanErr)
-		}
-		extra := json.RawMessage(extraRaw)
-		if !ConcatSMSReadyToNotify(messageID, extra) || SMSDecodeError(extra) != "" {
-			continue
-		}
-		if isOTP(body) {
-			ids = append(ids, id)
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return 0, fmt.Errorf("close candidate OTP SMS cursor: %w", err)
-	}
-	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("iterate candidate OTP SMS: %w", err)
-	}
-	if len(ids) == 0 {
-		return 0, nil
-	}
-
-	const batchSize = 200
-	var totalDeleted int64
-	for start := 0; start < len(ids); start += batchSize {
-		end := start + batchSize
-		if end > len(ids) {
-			end = len(ids)
-		}
-		chunk := ids[start:end]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			placeholders[i] = "?"
-			args[i] = id
-		}
-		query := fmt.Sprintf("DELETE FROM sms_messages WHERE id IN (%s)", strings.Join(placeholders, ","))
-		res, execErr := s.db.ExecContext(ctx, query, args...)
-		if execErr != nil {
-			return totalDeleted, fmt.Errorf("delete expired OTP SMS batch: %w", execErr)
-		}
-		affected, affErr := res.RowsAffected()
-		if affErr != nil {
-			return totalDeleted, fmt.Errorf("read deleted OTP SMS count: %w", affErr)
-		}
-		totalDeleted += affected
-	}
-	return totalDeleted, nil
 }
 
 func (s *Store) DeleteSMSThread(

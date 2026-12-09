@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -128,5 +129,207 @@ func TestPruneExpiredVerificationSMS_RespectsSafetyInvariants(t *testing.T) {
 		if _, err := database.SMSMessage(ctx, keptID); err != nil {
 			t.Fatalf("expected message %d to be retained, err = %v", keptID, err)
 		}
+	}
+}
+
+func TestPruneExpiredVerificationSMSPreservesBinary(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	old := time.Now().Add(-2 * time.Hour)
+	for _, test := range []struct {
+		encoding string
+		deleted  bool
+	}{
+		{encoding: "gsm7_pdu", deleted: true},
+		{encoding: "ucs2_pdu", deleted: true},
+		{encoding: "8bit_pdu"},
+		{encoding: "wap_push"},
+		{encoding: "unknown"},
+	} {
+		t.Run(test.encoding, func(t *testing.T) {
+			extra, err := json.Marshal(map[string]string{"encoding": test.encoding})
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, err := database.SaveSMSMessage(ctx, SMSMessage{
+				MessageID: test.encoding, DeviceID: "reader", Peer: "service", Direction: "inbound",
+				Body: "123456", Timestamp: old, CreatedAt: old, Extra: extra,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.PruneExpiredVerificationSMS(ctx, old, func(body string) bool {
+				return body == "123456"
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, err = database.SMSMessage(ctx, row.ID)
+			if test.deleted && err != ErrNotFound || !test.deleted && err != nil {
+				t.Fatalf("message deletion = %v, want deleted=%v", err, test.deleted)
+			}
+		})
+	}
+}
+
+func TestPruneExpiredVerificationSMSPreservesMultipartWithBinarySegment(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	old := time.Now().Add(-2 * time.Hour)
+	message := SMSMessage{
+		MessageID: ConcatMessageIDPrefix + "mixed", DeviceID: "reader", Peer: "service",
+		Source: "ims", Direction: "inbound", Body: "123", PartsTotal: 2, Timestamp: old, CreatedAt: old,
+		Extra: json.RawMessage(`{"encoding":"8bit_pdu","concat":{"sequence":1,"total":2}}`),
+	}
+	if _, err := database.SaveSMSMessage(ctx, message); err != nil {
+		t.Fatal(err)
+	}
+	message.Body = "456"
+	message.Extra = json.RawMessage(`{"encoding":"gsm7_pdu","concat":{"sequence":2,"total":2}}`)
+	saved, err := database.SaveSMSMessage(ctx, message)
+	if err != nil || saved.Body != "123456" || !ConcatSMSReadyToNotify(saved.MessageID, saved.Extra) {
+		t.Fatalf("assembled message = %+v, %v", saved, err)
+	}
+	if deleted, err := database.PruneExpiredVerificationSMS(ctx, old, func(string) bool { return true }); err != nil || deleted != 0 {
+		t.Fatalf("prune deleted %d mixed multipart messages, error %v", deleted, err)
+	}
+}
+
+func TestPruneExpiredVerificationSMSPreservesUpdatedRow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	database, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	old := time.Now().Add(-2 * time.Hour)
+	const modemRecordID = "modem:SM:7:1122334455667788"
+	message := SMSMessage{
+		MessageID: modemRecordID, DeviceID: "reader", ModemIMEI: "12345", ICCID: "card-one", IMSI: "12345678", Peer: "service",
+		Source: "cellular_at", Direction: "inbound", Body: "123456", Timestamp: old, CreatedAt: old,
+		Extra: json.RawMessage(`{"encoding":"gsm7_pdu"}`),
+	}
+	initial, err := database.SaveModemSMSMessage(ctx, message, modemRecordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := database.PruneExpiredVerificationSMS(ctx, old, func(body string) bool {
+		// Model a rescan after the candidate was read, before its deletion.
+		message.Body = "ordinary message"
+		message.Extra = json.RawMessage(`{"decode_error":"truncated"}`)
+		saved, err := database.SaveModemSMSMessage(ctx, message, modemRecordID)
+		if err != nil || saved.Message.ID != initial.Message.ID || saved.Suppressed {
+			t.Fatalf("modem update = %+v, %v", saved, err)
+		}
+		return body == "123456"
+	})
+	if err != nil || deleted != 0 {
+		t.Fatalf("prune deleted %d, error %v", deleted, err)
+	}
+	saved, err := database.SaveModemSMSMessage(ctx, message, modemRecordID)
+	if err != nil || saved.Suppressed || saved.Message.ID != initial.Message.ID || saved.Message.Body != message.Body {
+		t.Fatalf("rescan did not find updated message: %+v, %v", saved, err)
+	}
+}
+
+func TestOTPPrunedModemRecordRemainsSuppressedAfterReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vocat.db")
+	database, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	old := time.Now().Add(-2 * time.Hour)
+	const modemRecordID = "modem:SM:7:1122334455667788"
+	message := SMSMessage{
+		MessageID: modemRecordID, DeviceID: "reader", ModemIMEI: "12345", ICCID: "card-one", IMSI: "12345678", Peer: "service",
+		Source: "cellular_at", Direction: "inbound", Body: "123456", Timestamp: old, CreatedAt: old,
+		Extra: json.RawMessage(`{"encoding":"gsm7_pdu"}`),
+	}
+	if saved, err := database.SaveModemSMSMessage(ctx, message, modemRecordID); err != nil || !saved.Inserted {
+		t.Fatalf("initial modem save = %+v, %v", saved, err)
+	}
+	if deleted, err := database.PruneExpiredVerificationSMS(ctx, old, func(string) bool { return true }); err != nil || deleted != 1 {
+		t.Fatalf("prune deleted %d, error %v", deleted, err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	message.DeviceID = "renamed-reader"
+	if saved, err := reopened.SaveModemSMSMessage(ctx, message, modemRecordID); err != nil || !saved.Suppressed || saved.Inserted {
+		t.Fatalf("modem rescan after reopening = %+v, %v", saved, err)
+	}
+	unknown := message
+	unknown.ICCID, unknown.IMSI = "", ""
+	if saved, err := reopened.SaveModemSMSMessage(ctx, unknown, modemRecordID); err != nil || !saved.Deferred || saved.Inserted {
+		t.Fatalf("modem rescan without SIM identity = %+v, %v", saved, err)
+	}
+	message.ICCID = "card-two"
+	if saved, err := reopened.SaveModemSMSMessage(ctx, message, modemRecordID); err != nil || saved.Suppressed || !saved.Inserted {
+		t.Fatalf("same modem slot/PDU on a different SIM = %+v, %v", saved, err)
+	}
+}
+
+func TestOTPPruningPreservesUnknownModemRecords(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	old := time.Now().Add(-2 * time.Hour)
+	for _, record := range []SMSMessage{
+		{MessageID: "modem:SM:7:1122334455667788", Extra: json.RawMessage(`{"encoding":"gsm7_pdu"}`)},
+		{MessageID: "modem:ME:7:1122334455667788"},
+	} {
+		record.DeviceID, record.ModemIMEI, record.Peer = "reader", "12345", "service"
+		record.Source, record.Direction, record.Body = "cellular_at", "inbound", "123456"
+		record.Timestamp, record.CreatedAt = old, old
+		if _, err := database.SaveModemSMSMessage(ctx, record, record.MessageID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if deleted, err := database.PruneExpiredVerificationSMS(ctx, old, func(string) bool { return true }); err != nil || deleted != 0 {
+		t.Fatalf("prune deleted %d with missing metadata, error %v", deleted, err)
+	}
+}
+
+func TestOTPPrunedModemMemorySurvivesSIMChange(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	old := time.Now().Add(-2 * time.Hour)
+	const modemRecordID = "modem:ME:7:1122334455667788"
+	message := SMSMessage{
+		MessageID: modemRecordID, DeviceID: "reader", ModemIMEI: "12345", Peer: "service", ICCID: "card-one",
+		Source: "cellular_at", Direction: "inbound", Body: "123456", Timestamp: old, CreatedAt: old,
+		Extra: json.RawMessage(`{"encoding":"gsm7_pdu"}`),
+	}
+	if _, err := database.SaveModemSMSMessage(ctx, message, modemRecordID); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := database.PruneExpiredVerificationSMS(ctx, old, func(string) bool { return true }); err != nil || deleted != 1 {
+		t.Fatalf("prune deleted %d, error %v", deleted, err)
+	}
+	message.ICCID = "card-two"
+	if saved, err := database.SaveModemSMSMessage(ctx, message, modemRecordID); err != nil || !saved.Suppressed || saved.Inserted {
+		t.Fatalf("modem memory after SIM change = %+v, %v", saved, err)
 	}
 }

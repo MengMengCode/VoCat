@@ -1533,8 +1533,8 @@ export const EN_DICT: Record<string, string> = {
   "1 小时": "1 hour",
   "6 小时": "6 hours",
   "3 天": "3 days",
-  "仅清理入站满保留时长的 4–8 位纯数字及含明确验证码标识的短信；以消息入库与接收时间的较晚者计时，账单、卡尾号、漫游提示及发出的短信不会删除。":
-    "Only inbound 4–8 digit numeric messages and messages with explicit OTP keywords older than the retention period (measured from the later of message time and archive time) are deleted. Billing alerts, card-ending notices, roaming tips, and outbound SMS are kept.",
+  "开启时会立即清理已到期的历史记录。清理范围为纯 4–8 位数字的入站文本短信，以及数字与认证用语直接关联的入站验证码短信。保留时长从接收和入库时间中较晚者算起。":
+    "Enabling cleanup immediately deletes expired history. It applies to incoming text messages made up of 4–8 digits and incoming messages where the digits are identified as a verification code. Retention starts at the later of receipt and archival.",
   "已开启验证码短信自动清理": "Verification SMS auto-cleanup is on",
   "已关闭验证码短信自动清理": "Verification SMS auto-cleanup is off",
   "验证码保留时长已保存": "Verification code retention saved",

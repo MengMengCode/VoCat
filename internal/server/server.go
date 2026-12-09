@@ -99,6 +99,7 @@ type Server struct {
 	lookupPublicIP      func(context.Context, string) (exportproxy.PublicIPInfo, error)
 	automaticTasks      *automaticTaskScheduler
 	smsSyncMu           sync.Mutex
+	smsOtpRetentionMu   sync.Mutex // Serializes OTP policy changes with reads and pruning.
 	// qqBotBindMu 保护 qqBotBind：当前或最近一次 QQ 机器人接收方绑定。
 	qqBotBindMu sync.Mutex
 	qqBotBind   *qqBotBindSession

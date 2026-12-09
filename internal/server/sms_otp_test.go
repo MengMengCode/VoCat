@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -86,13 +88,16 @@ func TestSMSSettingsOTPRetentionLifecycle(t *testing.T) {
 		t.Fatalf("unexpected default SMS settings: %+v", getResp.Data)
 	}
 
-	// Reject out-of-range TTL.
+	// Reject out-of-range TTL before changing any other setting in the same write.
 	badRec := httptest.NewRecorder()
-	badReq := httptest.NewRequest(http.MethodPut, "/api/settings/sms", strings.NewReader(`{"auto_delete_otp_ttl_minutes":1}`))
+	badReq := httptest.NewRequest(http.MethodPut, "/api/settings/sms", strings.NewReader(`{"auto_clear_modem_storage":false,"auto_delete_otp_ttl_minutes":1}`))
 	badReq.Header.Set("Content-Type", "application/json")
 	srv.handleSMSSettings(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid TTL, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	if !developer.AutoClearModemStorage(ctx, database) {
+		t.Fatal("invalid OTP TTL changed the modem auto-clear setting")
 	}
 
 	// Seed an expired OTP and a non-OTP message; enabling auto-delete prunes only the expired OTP.
@@ -142,5 +147,86 @@ func TestSMSSettingsOTPRetentionLifecycle(t *testing.T) {
 	}
 	if _, err := database.SMSMessage(ctx, keepMsg.ID); err != nil {
 		t.Fatalf("expected non-OTP bank card message to remain, err = %v", err)
+	}
+}
+
+func TestSMSSettingsRollBackMixedUpdateOnDatabaseFailure(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "settings.db")
+	database, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	conn, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(ctx, `
+		CREATE TRIGGER reject_otp_setting BEFORE INSERT ON app_settings
+		WHEN NEW.key = 'sms.auto_delete_otp'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated settings failure');
+		END
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{store: database, logger: regionTestLogger(), maxRequestBodyBytes: 4096}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/sms",
+		strings.NewReader(`{"auto_clear_modem_storage":false,"auto_delete_otp_enabled":true}`))
+	srv.handleSMSSettings(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for failed write, got %d: %s", rec.Code, rec.Body)
+	}
+	if !developer.AutoClearModemStorage(ctx, database) {
+		t.Fatal("failed database write changed the modem auto-clear setting")
+	}
+}
+
+func TestSMSSettingsConcurrentOTPPartialUpdates(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	srv := &Server{store: database, logger: regionTestLogger(), maxRequestBodyBytes: 4096}
+
+	for range 10 {
+		reset := httptest.NewRecorder()
+		srv.handleSMSSettings(reset, httptest.NewRequest(http.MethodPut, "/api/settings/sms",
+			strings.NewReader(`{"auto_delete_otp_enabled":false,"auto_delete_otp_ttl_minutes":60}`)))
+		if reset.Code != http.StatusOK {
+			t.Fatalf("reset policy returned %d: %s", reset.Code, reset.Body)
+		}
+
+		start := make(chan struct{})
+		results := make(chan *httptest.ResponseRecorder, 2)
+		for _, body := range []string{`{"auto_delete_otp_enabled":true}`, `{"auto_delete_otp_ttl_minutes":17}`} {
+			go func() {
+				<-start
+				rec := httptest.NewRecorder()
+				srv.handleSMSSettings(rec, httptest.NewRequest(http.MethodPut, "/api/settings/sms", strings.NewReader(body)))
+				results <- rec
+			}()
+		}
+		close(start)
+		for range 2 {
+			if rec := <-results; rec.Code != http.StatusOK {
+				t.Fatalf("partial policy update returned %d: %s", rec.Code, rec.Body)
+			}
+		}
+
+		saved, err := developer.AutoDeleteOTP(ctx, database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.Enabled || saved.TTLMinutes != 17 {
+			t.Fatalf("concurrent successful updates saved %+v, want enabled=true ttl=17", saved)
+		}
 	}
 }

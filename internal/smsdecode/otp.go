@@ -12,24 +12,44 @@ import (
 // one-time code messages even if they mention verification codes in passing.
 const maxOTPRuneLength = 320
 
-var cjkOTPKeywords = [...]string{
-	// Simplified Chinese
-	"验证码", "校验码", "动态码", "认证码", "确认码", "安全码", "登录码", "一次性密码", "动态密码",
-	// Traditional Chinese
-	"驗證碼", "校驗碼", "動態碼", "認證碼", "確認碼", "安全碼", "登入碼", "一次性密碼", "動態密碼",
-	// Japanese
-	"認証コード", "確認コード",
-}
+const (
+	latinOTPLabel = `\b(?:(?:verification|authentication|auth|login|sign[ \t-]?in)[ \t]+code` +
+		`|(?:verification|authentication)[ \t]+passcode` +
+		`|(?:one[ \t-]?time|single[ \t-]?use)[ \t]+(?:code|password|passcode|pin)|otp)\b`
+	germanOTPLabel = `\b(?:einmalcode|einmalpasswort|einmaliger[ \t]+code|anmeldecode|verifizierungscode|authentifizierungscode` +
+		`|(?:bestätigungscode|sicherheitscode)[ \t]+(?:zum[ \t]+anmelden|für[ \t]+die[ \t]+anmeldung))\b`
+	chineseOTPLabel  = `(?:验证码|驗證碼|校验码|校驗碼|动态码|動態碼|认证码|認證碼|登录码|登入碼|一次性密码|一次性密碼|动态密码|動態密碼)`
+	japaneseOTPLabel = `(?:認証コード|ログインコード|ワンタイム(?:パスワード|コード))`
+	otpPurpose       = `(?:sign[ \t-]?in(?:to)?|log[ \t-]?in(?:to)?|verify[ \t]+your[ \t]+(?:account|identity|email|phone(?:[ \t]+number)?))`
+)
 
-var latinOTPKeywordPattern = regexp.MustCompile(
+// The label and its digits must be part of the same expression. Restrict the
+// words and separators between them so an advisory mentioning codes cannot
+// turn a separate amount, ticket number, or phone number into a code.
+var otpLabelBeforeDigits = regexp.MustCompile(
 	`(?i)(?:` +
-		`\b(?:verification|security|confirmation|authentication|auth|login|sign[-\s]?in|access|activation|one[-\s]?time)\s+(?:code|password|passcode|pin)\b` +
-		`|\b(?:otp|passcode|bestätigungscode|sicherheitscode)\b` +
-		`|\bis\s+(?:the|your)\s+(?:[\w-]+\s+){0,3}code\b` +
-		`|\benter\s+(?:the\s+)?code\b` +
-		`|\byour\s+(?:[\w-]+\s+){0,2}code\s+is\b` +
+		latinOTPLabel + `(?:[ \t]+\(otp\))?(?:[ \t]+for[ \t]+(?:login|sign[ \t-]?in))?(?:[ \t]+is\b)?` +
+		`|` + germanOTPLabel + `(?:[ \t]+(?:ist|lautet)\b)?` +
+		`|` + chineseOTPLabel + `[ \t　]*(?:为|為|是)?` +
+		`|` + japaneseOTPLabel + `[ \t　]*は?` +
+		`|\bcode[ \t]+to[ \t]+` + otpPurpose + `[ \t]+is\b` +
+		`|\bto[ \t]+activate[ \t]+your[ \t]+(?:account|profile),?[ \t]+enter[ \t]+(?:the[ \t]+)?code\b` +
+		`)[ \t　]*(?:[:：=][ \t　]*)?(?:[a-z]{1,4}-[ \t　]*)?$`,
+)
+
+var otpLabelAfterDigits = regexp.MustCompile(
+	`(?i)^(?:` +
+		`[ \t]+is[ \t]+(?:the|your)[ \t]+(?:` + latinOTPLabel + `|code[ \t]+to[ \t]+` + otpPurpose + `\b)` +
+		`|[ \t]+ist[ \t]+(?:ihr|der)[ \t]+` + germanOTPLabel +
+		`|[ \t　]*(?:是|为|為)(?:(?:您|你)的?)?(?:登录|登入)?` + chineseOTPLabel +
+		`|[ \t　]*が[ \t　]*` + japaneseOTPLabel +
 		`)`,
 )
+
+// A generic “enter code” instruction is insufficient by itself. In this
+// construction the purpose comes immediately after the code.
+var otpInstructionBeforeDigits = regexp.MustCompile(`(?i)\b(?:use|enter)[ \t]+(?:the[ \t]+)?code[ \t]*(?:[:：][ \t]*)?$`)
+var otpPurposeAfterDigits = regexp.MustCompile(`(?i)^[ \t]+to[ \t]+` + otpPurpose + `\b`)
 
 var excludedPrefixWords = [...]string{
 	"ending in",
@@ -61,42 +81,35 @@ var excludedLatinUnits = [...]string{
 }
 
 var excludedPermanentCredentialKeywords = [...]string{
-	"初始密码",
-	"初始密碼",
-	"initial password",
-	"default password",
+	"初始密码", "初始密碼", "永久密码", "永久密碼", "永久有效", "长期有效", "長期有效",
+	"initial password", "default password", "permanent password",
+	"initial pin", "default pin", "permanent pin", "reusable pin",
+	"reusable code", "never expires", "does not expire",
 }
 
-// IsVerificationCodeSMS reports whether body is a disposable numeric one-time
-// verification message: either a standalone 4-8 digit numeric message or a
-// short template message containing both an explicit OTP keyword and a
-// standalone 4-8 digit verification code.
+// IsVerificationCodeSMS reports whether body is a standalone 4–8 digit ASCII
+// message or directly associates a standalone number of that length with
+// one-time or authentication wording. Generic access, security, confirmation,
+// and discount wording alone is insufficient.
 //
-// Control messages (such as OMTP Visual Voicemail), initial/permanent account
-// credential notices, long informational texts, and messages whose digits only
-// represent amounts, dates, units, or card tails return false.
+// Control messages (such as OMTP Visual Voicemail), permanent credential
+// notices, and long informational messages are excluded.
 func IsVerificationCodeSMS(body string) bool {
 	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return false
-	}
-	normalized := normalizeVVMBody(trimmed)
-	if strings.HasPrefix(normalized, vvmSyncPrefix) || strings.HasPrefix(normalized, vvmStatusPrefix) {
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxOTPRuneLength {
 		return false
 	}
 	if isPureASCIIDigits(trimmed, 4, 8) {
 		return true
 	}
-	if utf8.RuneCountInString(trimmed) > maxOTPRuneLength {
+	normalized := normalizeVVMBody(trimmed)
+	if strings.HasPrefix(normalized, vvmSyncPrefix) || strings.HasPrefix(normalized, vvmStatusPrefix) {
 		return false
 	}
 	if hasPermanentCredentialKeyword(trimmed) {
 		return false
 	}
-	if !hasOTPKeyword(trimmed) {
-		return false
-	}
-	return hasStandaloneOTPCode(trimmed)
+	return hasAssociatedOTPCode(trimmed)
 }
 
 func hasPermanentCredentialKeyword(text string) bool {
@@ -121,15 +134,6 @@ func isPureASCIIDigits(s string, minLen, maxLen int) bool {
 	return true
 }
 
-func hasOTPKeyword(text string) bool {
-	for _, kw := range cjkOTPKeywords {
-		if strings.Contains(text, kw) {
-			return true
-		}
-	}
-	return latinOTPKeywordPattern.MatchString(text)
-}
-
 func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }
@@ -138,7 +142,7 @@ func isASCIILetter(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
 }
 
-func hasStandaloneOTPCode(text string) bool {
+func hasAssociatedOTPCode(text string) bool {
 	n := len(text)
 	for i := 0; i < n; {
 		if !isASCIIDigit(text[i]) {
@@ -152,7 +156,11 @@ func hasStandaloneOTPCode(text string) bool {
 		}
 		digitLen := j - i
 		if digitLen >= 4 && digitLen <= 8 && isValidOTPDigitSpan(text, i, j) {
-			return true
+			before, after := text[:i], text[j:]
+			if otpLabelBeforeDigits.MatchString(before) || otpLabelAfterDigits.MatchString(after) ||
+				(otpInstructionBeforeDigits.MatchString(before) && otpPurposeAfterDigits.MatchString(after)) {
+				return true
+			}
 		}
 		i = j
 	}
@@ -162,7 +170,7 @@ func hasStandaloneOTPCode(text string) bool {
 func isValidOTPDigitSpan(text string, start, end int) bool {
 	if start > 0 {
 		prev, prevSize := utf8.DecodeLastRuneInString(text[:start])
-		if isASCIILetter(prev) {
+		if isASCIILetter(prev) || unicode.IsDigit(prev) {
 			return false
 		}
 		switch prev {
@@ -180,7 +188,7 @@ func isValidOTPDigitSpan(text string, start, end int) bool {
 
 	if end < len(text) {
 		next, nextSize := utf8.DecodeRuneInString(text[end:])
-		if isASCIILetter(next) {
+		if isASCIILetter(next) || unicode.IsDigit(next) {
 			return false
 		}
 		switch next {
@@ -194,7 +202,7 @@ func isValidOTPDigitSpan(text string, start, end int) bool {
 			}
 		case '-':
 			afterHyphen := end + nextSize
-			if afterHyphen < len(text) && isASCIIDigit(text[afterHyphen]) {
+			if afterHyphen < len(text) && (isASCIIDigit(text[afterHyphen]) || isASCIILetter(rune(text[afterHyphen]))) {
 				return false
 			}
 		}
