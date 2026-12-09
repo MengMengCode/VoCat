@@ -15,9 +15,16 @@ type unsafeRevertController struct {
 	wrongCard   bool
 	failFlight  bool
 	failForward bool
+	recovering  bool
+	waited      bool
 }
 
+var errLostForwardReply = errors.New("switch response lost after activating task profile")
+
 func (c *unsafeRevertController) SetFlight(ctx context.Context, id string, enabled bool) (device.FlightResult, error) {
+	if c.recovering {
+		return device.FlightResult{}, errors.New("profile recovery is still running")
+	}
 	if c.failFlight && enabled && c.currentICCID == "card-task" {
 		return device.FlightResult{}, errors.New("restore radio transition failed")
 	}
@@ -35,9 +42,15 @@ func (c *unsafeRevertController) ESIMSwitchProfile(ctx context.Context, id, icci
 	}
 	err := c.revertTestController.ESIMSwitchProfile(ctx, id, iccid, aid)
 	if err == nil && c.failForward && iccid == "card-task" {
-		return errors.New("switch response lost after activating task profile")
+		c.recovering = true
+		return errLostForwardReply
 	}
 	return err
+}
+
+func (c *unsafeRevertController) WaitESIMRecovery(context.Context, string) error {
+	c.waited, c.recovering = true, false
+	return nil
 }
 
 func TestAutomaticTaskRestoresOriginalAfterUncertainForwardSwitch(t *testing.T) {
@@ -57,12 +70,36 @@ func TestAutomaticTaskRestoresOriginalAfterUncertainForwardSwitch(t *testing.T) 
 	if err := s.store.UpsertDevice(ctx, store.Device{ID: "dev1", Name: "Modem"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.store.UpsertCardPolicy(ctx, store.CardPolicy{ICCID: "card-initial", Source: "user"}); err != nil {
+		t.Fatal(err)
+	}
 	_, err := s.executeAutomaticTask(ctx, store.AutomaticTask{
 		DeviceID: "dev1", ProfileICCID: "card-task", TaskType: "cellular_attach",
 		Environment: "cellular", RevertProfile: true, Payload: []byte(`{}`),
 	}, func(string) {})
-	if err == nil || ctrl.currentICCID != "card-initial" || len(ctrl.switches) != 2 {
+	var classified automaticTaskExecutionError
+	if !errors.Is(err, errLostForwardReply) || !errors.As(err, &classified) || !classified.retryable ||
+		!ctrl.waited || ctrl.currentICCID != "card-initial" || len(ctrl.switches) != 2 {
 		t.Fatalf("uncertain forward switch must fail and restore the original profile: err=%v, profile=%q, switches=%d", err, ctrl.currentICCID, len(ctrl.switches))
+	}
+}
+
+func TestAutomaticTaskDoesNotSwitchWithoutOriginalICCID(t *testing.T) {
+	s := blockedRegionServer(t, "310260123456789")
+	ctrl := &revertTestController{fakeDeviceController: fakeDeviceController{entry: device.Device{
+		ID: "dev1", Discovered: true, Snapshot: &device.Snapshot{},
+	}}}
+	s.devices = ctrl
+	ctx := context.Background()
+	if err := s.store.UpsertDevice(ctx, store.Device{ID: "dev1", Name: "Modem", NetworkEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.executeAutomaticTask(ctx, store.AutomaticTask{
+		DeviceID: "dev1", ProfileICCID: "card-task", TaskType: "cellular_attach",
+		Environment: "cellular", RevertProfile: true,
+	}, func(string) {})
+	if err == nil || len(ctrl.switches) != 0 || len(ctrl.actions) != 1 || ctrl.actions[0] != "refresh" {
+		t.Fatalf("expected a preflight failure without touching modem: err=%v, switches=%v, actions=%v", err, ctrl.switches, ctrl.actions)
 	}
 }
 

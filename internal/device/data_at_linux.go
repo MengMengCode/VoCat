@@ -40,30 +40,29 @@ func newATHostDataLink() atHostDataLink {
 
 type linuxATHostDataLink struct{}
 
-func (link *linuxATHostDataLink) VerifyDisabled(ctx context.Context, networkInterface string) error {
+func (link *linuxATHostDataLink) EnsureDisabled(ctx context.Context, networkInterface string) error {
 	iface, err := net.InterfaceByName(networkInterface)
 	if err != nil {
 		return fmt.Errorf("inspect host data interface: %w", err)
 	}
-	addresses, err := iface.Addrs()
-	if err != nil {
-		return fmt.Errorf("inspect host data addresses: %w", err)
-	}
-	if len(addresses) != 0 {
-		return errors.New("host data interface still has addresses")
+	if iface.Flags&net.FlagUp == 0 {
+		return nil
 	}
 	ipCommand, err := lookPathIP("ip")
 	if err != nil {
-		return fmt.Errorf("inspect host data routes: %w", err)
+		return fmt.Errorf("disable host data interface: %w", err)
 	}
-	for _, family := range []string{"-4", "-6"} {
-		routes, err := hostCommandOutput(ctx, ipCommand, family, "route", "show", "table", "all", "dev", networkInterface)
-		if err != nil {
-			return fmt.Errorf("inspect %s host data routes: %w", family, err)
-		}
-		if len(bytes.TrimSpace(routes)) != 0 {
-			return errors.New("host data interface still has routes")
-		}
+	// Bringing the link down prevents a stale address or a later DHCP/IPv6
+	// lease from carrying host traffic over a retained modem bearer.
+	if result, err := hostCommandOutput(ctx, ipCommand, "link", "set", "dev", networkInterface, "down"); err != nil {
+		return fmt.Errorf("disable host data interface: %w: %s", err, strings.TrimSpace(string(result)))
+	}
+	iface, err = net.InterfaceByName(networkInterface)
+	if err != nil {
+		return fmt.Errorf("verify host data interface: %w", err)
+	}
+	if iface.Flags&net.FlagUp != 0 {
+		return errors.New("host data interface is still up")
 	}
 	return nil
 }

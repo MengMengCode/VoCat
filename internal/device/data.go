@@ -37,7 +37,7 @@ type atHostDataSession interface {
 }
 
 type atHostDataDisabledChecker interface {
-	VerifyDisabled(context.Context, string) error
+	EnsureDisabled(context.Context, string) error
 }
 
 // atHostDataLink starts a host-side lease on a cellular network interface.
@@ -401,7 +401,6 @@ func (manager *Manager) setATNetwork(
 	profile := state.atProfile.PDP
 
 	if !enabled {
-		hadOwnedSession := state.atHostSession != nil || state.dataSession != nil
 		// Fail closed on the host path first: even a wedged modem must not
 		// leave an application routing through the cellular interface.
 		if err := manager.closeATHostSessionLocked(state); err != nil {
@@ -414,7 +413,7 @@ func (manager *Manager) setATNetwork(
 		if err != nil {
 			return NetworkResult{}, err
 		}
-		if detail, err := manager.ec20DisabledHostData(ctx, client, candidate, hadOwnedSession); err != nil {
+		if detail, err := manager.ec20DisabledHostData(ctx, client, candidate); err != nil {
 			return NetworkResult{}, err
 		} else if detail != "" {
 			return NetworkResult{Enabled: false, Backend: "at", Interface: networkInterface,
@@ -464,6 +463,31 @@ func (manager *Manager) setATNetwork(
 	// really refuses to proceed.
 	if response, queryErr := manager.command(ctx, client, "AT+CGACT?"); queryErr == nil &&
 		parsePDPContextActive(response, atDataPDPContextID) {
+		if manager.supportsRetainedATBearer(candidate) {
+			active, count, err := checkedPDPContextState(response, atDataPDPContextID)
+			if err != nil {
+				return NetworkResult{}, err
+			}
+			if active && count == 1 {
+				registered, err := manager.queryEPSRegistered(ctx, client)
+				if err != nil {
+					return NetworkResult{}, err
+				}
+				if registered {
+					if authentication != "NONE" || username != "" || password != "" {
+						return NetworkResult{}, errors.New("cannot verify credentials for the retained LTE bearer")
+					}
+					match, err := manager.retainedPDPMatches(ctx, client, apn, ipVersion)
+					if err != nil {
+						return NetworkResult{}, err
+					}
+					if !match {
+						return NetworkResult{}, errors.New("retained LTE bearer has different APN or IP settings; re-register before enabling data")
+					}
+					return manager.startATHostLease(ctx, state, client, candidate, apn, ipVersion, true)
+				}
+			}
+		}
 		if err := manager.deactivatePDPContext(ctx, client, candidate, profile); err != nil {
 			return NetworkResult{}, err
 		}
@@ -503,6 +527,11 @@ func (manager *Manager) setATNetwork(
 		}
 	}
 
+	return manager.startATHostLease(ctx, state, client, candidate, apn, ipVersion, false)
+}
+
+func (manager *Manager) startATHostLease(ctx context.Context, state *managedDevice, client modem.Client, candidate modem.Candidate, apn, ipVersion string, retained bool) (NetworkResult, error) {
+	networkInterface := strings.TrimSpace(candidate.NetworkInterface)
 	session, err := manager.atHostDataLink.Start(ctx, networkInterface)
 	if err != nil {
 		// The host path must be gone before the modem rollback: a half-lazy
@@ -513,37 +542,46 @@ func (manager *Manager) setATNetwork(
 				return NetworkResult{}, errors.Join(fmt.Errorf("start AT host data session: %w", err), cleanupErr)
 			}
 		}
+		if retained {
+			return NetworkResult{}, fmt.Errorf("start AT host data session: %w", err)
+		}
 		rollbackContext, cancelRollback := context.WithTimeout(context.Background(), atDataCleanupTimeout)
 		defer cancelRollback()
-		if rollbackErr := manager.deactivatePDPContext(rollbackContext, client, candidate, profile); rollbackErr != nil {
+		if rollbackErr := manager.deactivatePDPContext(rollbackContext, client, candidate, state.atProfile.PDP); rollbackErr != nil {
 			return NetworkResult{}, fmt.Errorf("start AT host data session: %w (PDP rollback failed: %v)", err, rollbackErr)
 		}
 		return NetworkResult{}, fmt.Errorf("start AT host data session: %w", err)
 	}
 	state.atHostSession = session
+	detail := "PDP context activated and host lease established"
+	if retained {
+		detail = "Retained LTE bearer reused and host lease established"
+	}
 	return NetworkResult{
 		Enabled:   true,
 		Backend:   "at",
 		Interface: networkInterface,
 		APN:       apn,
 		IPVersion: ipVersion,
-		Detail:    "PDP context activated and host lease established",
+		Detail:    detail,
 	}, nil
 }
 
-// LTE must retain its last PDN while registered. This preflight does not
-// suppress a failed deactivate: it avoids issuing that invalid operation only
-// after independently proving there is no host data path or owned session.
-func (manager *Manager) ec20DisabledHostData(ctx context.Context, client modem.Client, candidate modem.Candidate, hadOwnedSession bool) (string, error) {
-	if hadOwnedSession || candidate.VendorID != "2c7c" || candidate.ProductID != "0125" || candidate.NetworkInterface == "" {
+// The EC20 R2 and EC25 share this USB ID. The retained-bearer path also needs
+// platform support for taking the corresponding host interface down.
+func (manager *Manager) supportsRetainedATBearer(candidate modem.Candidate) bool {
+	_, ok := manager.atHostDataLink.(atHostDataDisabledChecker)
+	return ok && candidate.VendorID == "2c7c" && candidate.ProductID == "0125" &&
+		strings.TrimSpace(candidate.NetworkInterface) != ""
+}
+
+func (manager *Manager) ec20DisabledHostData(ctx context.Context, client modem.Client, candidate modem.Candidate) (string, error) {
+	if !manager.supportsRetainedATBearer(candidate) {
 		return "", nil
 	}
-	checker, ok := manager.atHostDataLink.(atHostDataDisabledChecker)
-	if !ok {
-		return "", nil
-	}
-	if err := checker.VerifyDisabled(ctx, candidate.NetworkInterface); err != nil {
-		return "", fmt.Errorf("verify EC20 host data disabled: %w", err)
+	checker := manager.atHostDataLink.(atHostDataDisabledChecker)
+	if err := checker.EnsureDisabled(ctx, strings.TrimSpace(candidate.NetworkInterface)); err != nil {
+		return "", fmt.Errorf("disable EC20 host data: %w", err)
 	}
 	response, err := manager.command(ctx, client, "AT+CGACT?")
 	if err != nil {
@@ -559,29 +597,75 @@ func (manager *Manager) ec20DisabledHostData(ctx context.Context, client modem.C
 	if count != 1 {
 		return "", nil
 	}
-	response, err = manager.command(ctx, client, "AT+CEREG?")
+	registered, err := manager.queryEPSRegistered(ctx, client)
 	if err != nil {
 		return "", err
 	}
+	if registered {
+		return "Host data disabled; last LTE default bearer retained", nil
+	}
+	return "", nil
+}
+
+func (manager *Manager) queryEPSRegistered(ctx context.Context, client modem.Client) (bool, error) {
+	response, err := manager.command(ctx, client, "AT+CEREG?")
+	if err != nil {
+		return false, err
+	}
+	var n, status int
+	found := false
 	for _, line := range response.Lines {
 		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(line)), "+CEREG:") {
 			continue
 		}
 		fields := strings.Split(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), ",")
 		if len(fields) < 2 {
-			return "", errors.New("invalid EPS registration query response")
+			continue // A one-field unsolicited registration update.
 		}
-		n, nErr := strconv.Atoi(strings.TrimSpace(fields[0]))
-		status, statusErr := strconv.Atoi(strings.TrimSpace(fields[1]))
-		if nErr != nil || statusErr != nil || n < 0 || n > 5 || status < 0 || status > 10 {
-			return "", errors.New("invalid EPS registration query response")
+		mode, nErr := strconv.Atoi(strings.TrimSpace(fields[0]))
+		reported, statusErr := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if nErr != nil || statusErr != nil || mode < 0 || mode > 5 || reported < 0 || reported > 10 {
+			continue
 		}
-		if status == 1 || status == 5 {
-			return "Host data disabled; last LTE default bearer retained", nil
+		if found && (mode != n || reported != status) {
+			return false, errors.New("ambiguous EPS registration query response")
 		}
-		return "", nil
+		n, status, found = mode, reported, true
 	}
-	return "", errors.New("missing EPS registration query response")
+	if !found {
+		return false, errors.New("missing valid EPS registration query response")
+	}
+	return status == 1 || status == 5, nil
+}
+
+func (manager *Manager) retainedPDPMatches(ctx context.Context, client modem.Client, apn, ipVersion string) (bool, error) {
+	response, err := manager.command(ctx, client, "AT+CGDCONT?")
+	if err != nil {
+		return false, err
+	}
+	found, matches := false, false
+	for _, line := range response.Lines {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CGDCONT:") {
+			continue
+		}
+		fields := strings.SplitN(line[len("+CGDCONT:"):], ",", 4)
+		cid, err := strconv.Atoi(strings.TrimSpace(fields[0]))
+		if err != nil || cid != atDataPDPContextID {
+			continue
+		}
+		if found || len(fields) < 3 {
+			return false, errors.New("invalid retained PDP context definition")
+		}
+		version, versionErr := strconv.Unquote(strings.TrimSpace(fields[1]))
+		configuredAPN, apnErr := strconv.Unquote(strings.TrimSpace(fields[2]))
+		if versionErr != nil || apnErr != nil {
+			return false, errors.New("invalid retained PDP context definition")
+		}
+		found = true
+		matches = normalizeIPVersion(version) == ipVersion && strings.EqualFold(configuredAPN, apn)
+	}
+	return matches, nil
 }
 
 func checkedPDPContextState(response modem.Response, target int) (bool, int, error) {

@@ -15,7 +15,7 @@ type checkedDisabledATLink struct {
 	checks    int
 }
 
-func (link *checkedDisabledATLink) VerifyDisabled(context.Context, string) error {
+func (link *checkedDisabledATLink) EnsureDisabled(context.Context, string) error {
 	link.checks++
 	return link.verifyErr
 }
@@ -33,7 +33,7 @@ func newEC20DisableTestManager(t *testing.T, client modem.Client, link *checkedD
 func TestEC20DisablePreservesVerifiedLastEPSBearer(t *testing.T) {
 	client := &transcriptClient{steps: []clientStep{
 		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1", "+CGACT: 2,0", "+CGACT: 3,0")},
-		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,5")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 5", "+CEREG: 1,5")},
 	}}
 	link := &checkedDisabledATLink{}
 	manager, id := newEC20DisableTestManager(t, client, link)
@@ -103,8 +103,9 @@ func TestEC20DisableDoesNotIgnoreUncertainState(t *testing.T) {
 	}
 }
 
-func TestEC20OwnedSessionStillSurfacesDeactivateFailure(t *testing.T) {
+func TestEC20OwnedSessionStillSurfacesOrdinaryDeactivateFailure(t *testing.T) {
 	client := &transcriptClient{steps: []clientStep{
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1", "+CGACT: 2,1")},
 		{command: "AT+CGACT=0,1", err: &modem.CommandError{Command: "AT+CGACT=0,1", Final: "ERROR"}},
 	}}
 	link := &checkedDisabledATLink{}
@@ -120,8 +121,48 @@ func TestEC20OwnedSessionStillSurfacesDeactivateFailure(t *testing.T) {
 	if _, err := manager.SetNetwork(context.Background(), id, NetworkRequest{Backend: "at", Enabled: false}); err == nil {
 		t.Fatal("owned session deactivate error was ignored")
 	}
-	if !session.isClosed() || link.checks != 0 {
+	if !session.isClosed() || link.checks != 1 {
 		t.Fatalf("owned session closed=%v; bypass checks=%d", session.isClosed(), link.checks)
 	}
 	client.assertDone(t)
+}
+
+func TestEC20DisableThenEnableWithRetainedBearer(t *testing.T) {
+	for _, tc := range []struct {
+		name, requestAPN string
+		leaseError       error
+		wantSuccess      bool
+	}{
+		{name: "matching profile", requestAPN: "internet", wantSuccess: true},
+		{name: "changed APN", requestAPN: "another-apn"},
+		{name: "host lease fails", requestAPN: "internet", leaseError: errors.New("DHCP failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &transcriptClient{steps: []clientStep{
+				{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1")},
+				{command: "AT+CEREG?", response: okResponse("+CEREG: 0,5")},
+				{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1")},
+				{command: "AT+CEREG?", response: okResponse("+CEREG: 0,5")},
+				{command: "AT+CGDCONT?", response: okResponse(`+CGDCONT: 1,"IP","internet","0.0.0.0",0,0`)},
+			}}
+			link := &checkedDisabledATLink{}
+			link.err = tc.leaseError
+			manager, id := newEC20DisableTestManager(t, client, link)
+			ctx := context.Background()
+			if disabled, err := manager.SetNetwork(ctx, id, NetworkRequest{Backend: "at"}); err != nil || disabled.Enabled {
+				t.Fatalf("disable = %+v, %v", disabled, err)
+			}
+			result, err := manager.SetNetwork(ctx, id, NetworkRequest{Backend: "at", Enabled: true, APN: tc.requestAPN})
+			if (err == nil) != tc.wantSuccess || result.Enabled != tc.wantSuccess {
+				t.Fatalf("enable = %+v, %v", result, err)
+			}
+			if tc.leaseError != nil && !errors.Is(err, tc.leaseError) {
+				t.Fatalf("enable returned %v, want host lease error", err)
+			}
+			if started := len(link.startedInterfaces()); (started == 1) != (tc.requestAPN == "internet") {
+				t.Fatalf("host lease attempts = %d", started)
+			}
+			client.assertDone(t)
+		})
+	}
 }
