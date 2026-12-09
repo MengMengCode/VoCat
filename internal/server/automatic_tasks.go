@@ -37,6 +37,10 @@ type automaticTaskExecutionError struct {
 func (value automaticTaskExecutionError) Error() string { return value.err.Error() }
 func (value automaticTaskExecutionError) Unwrap() error { return value.err }
 
+func automaticTaskCleanupFailure(taskErr, cleanupErr error) error {
+	return automaticTaskExecutionError{err: errors.Join(taskErr, cleanupErr), retryable: false}
+}
+
 type automaticTaskProgress func(string)
 
 type automaticTaskEnvironmentSnapshot struct {
@@ -191,6 +195,48 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	}
 	progress("正在检查设备和 eSIM Profile")
 	config, entry, physicalID, revertState, err := s.ensureAutomaticTaskProfile(ctx, task, progress)
+	if err != nil && (!task.RevertProfile || !revertState.needed) {
+		return "", err
+	}
+	forwardFailure := err
+	var snapshot automaticTaskEnvironmentSnapshot
+	var targetPolicySaved bool
+	defer func() {
+		cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(context.Background()), 90*time.Second)
+		defer cancelCleanup()
+
+		// Always ensure target profile's persistent policy in store is restored.
+		if targetPolicySaved {
+			if upsertErr := s.store.UpsertCardPolicy(cleanupContext, snapshot.policy); upsertErr != nil {
+				s.logger.Warn("persist target card policy", "error", upsertErr)
+				err = automaticTaskCleanupFailure(err, fmt.Errorf("restore target card policy: %w", upsertErr))
+			}
+		}
+
+		if task.RevertProfile && revertState.needed {
+			progress("正在切回执行前的 eSIM Profile")
+			if restoreErr := s.restoreAutomaticTaskProfile(task.DeviceID, revertState, forwardFailure != nil, progress); restoreErr != nil {
+				s.logger.Warn("automatic task failed to restore initial profile", "device_id", task.DeviceID, "error", restoreErr)
+				output = ""
+				err = automaticTaskCleanupFailure(err, restoreErr)
+				return
+			}
+			// The task action never ran and the original state is restored.
+			if forwardFailure != nil && ctx.Err() == nil {
+				err = automaticTaskExecutionError{err: forwardFailure, retryable: true}
+			}
+			return
+		}
+
+		if !targetPolicySaved {
+			return
+		}
+		progress("正在恢复该 Profile 原先保存的卡策略")
+		if restoreErr := s.restoreAutomaticTaskEnvironment(physicalID, snapshot); restoreErr != nil {
+			output = ""
+			err = automaticTaskCleanupFailure(err, fmt.Errorf("restore card policy: %w", restoreErr))
+		}
+	}()
 	if err != nil {
 		return "", err
 	}
@@ -201,66 +247,8 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	} else if policyErr != nil {
 		return "", fmt.Errorf("read saved card policy: %w", policyErr)
 	}
-	snapshot := automaticTaskEnvironmentSnapshot{config: config, policy: policy}
-	actionCompleted := false
-	defer func() {
-		cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(context.Background()), 90*time.Second)
-		defer cancelCleanup()
-
-		// Always ensure target profile's persistent policy in store is restored.
-		if upsertErr := s.store.UpsertCardPolicy(cleanupContext, snapshot.policy); upsertErr != nil {
-			s.logger.Warn("persist target card policy", "error", upsertErr)
-		}
-
-		if task.RevertProfile && revertState.needed {
-			progress("正在切回执行前的 eSIM Profile")
-			_, _ = s.devices.SetFlight(cleanupContext, physicalID, true)
-			if switchBackErr := s.devices.ESIMSwitchProfile(cleanupContext, physicalID, revertState.initialICCID, revertState.initialAID); switchBackErr != nil {
-				s.logger.Warn("automatic task failed to revert to initial profile", "device_id", task.DeviceID, "initial_iccid", revertState.initialICCID, "error", switchBackErr)
-				_ = s.restoreAutomaticTaskEnvironment(physicalID, snapshot)
-				if err == nil {
-					output = ""
-					err = automaticTaskExecutionError{
-						err: fmt.Errorf("task finished, but failed to revert to previous profile %s: %w", revertState.initialICCID, switchBackErr),
-						retryable: false,
-					}
-				} else {
-					err = fmt.Errorf("%w; additionally failed to revert to previous profile %s: %v", err, revertState.initialICCID, switchBackErr)
-				}
-				return
-			}
-			if refreshSnap, verifyErr := s.devices.Refresh(cleanupContext, physicalID); verifyErr == nil && !strings.EqualFold(strings.TrimSpace(refreshSnap.ICCID), revertState.initialICCID) {
-				s.logger.Warn("revert verification failed", "expected", revertState.initialICCID, "actual", refreshSnap.ICCID)
-			}
-			progress("正在恢复原卡环境与网络策略")
-			if restoreErr := s.restoreAutomaticTaskEnvironment(physicalID, revertState.snapshot); restoreErr != nil {
-				s.logger.Warn("automatic task failed to restore initial profile environment", "device_id", task.DeviceID, "initial_iccid", revertState.initialICCID, "error", restoreErr)
-				if err == nil {
-					output = ""
-					err = automaticTaskExecutionError{
-						err: fmt.Errorf("reverted to profile %s, but failed to restore policy: %w", revertState.initialICCID, restoreErr),
-						retryable: false,
-					}
-				} else {
-					err = fmt.Errorf("%w; reverted to profile %s but policy restoration failed: %v", err, revertState.initialICCID, restoreErr)
-				}
-				return
-			}
-			return
-		}
-
-		progress("正在恢复该 Profile 原先保存的卡策略")
-		if restoreErr := s.restoreAutomaticTaskEnvironment(physicalID, snapshot); restoreErr != nil {
-			if err == nil && actionCompleted {
-				output = ""
-				err = automaticTaskExecutionError{err: fmt.Errorf("task completed but card policy restoration failed: %w", restoreErr), retryable: false}
-			} else if err == nil {
-				err = fmt.Errorf("restore card policy: %w", restoreErr)
-			} else {
-				err = fmt.Errorf("%w; card policy restoration also failed: %v", err, restoreErr)
-			}
-		}
-	}()
+	snapshot = automaticTaskEnvironmentSnapshot{config: config, policy: policy}
+	targetPolicySaved = true
 	if err := s.prepareAutomaticTaskEnvironment(ctx, &config, entry, physicalID, task, progress); err != nil {
 		return "", err
 	}
@@ -283,7 +271,6 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	default:
 		return "", fmt.Errorf("unsupported automatic task type %q", task.TaskType)
 	}
-	actionCompleted = err == nil
 	return output, err
 }
 
@@ -293,6 +280,58 @@ type automaticTaskRevertState struct {
 	initialICCID string
 	initialAID   string
 	snapshot     automaticTaskEnvironmentSnapshot
+}
+
+func (s *Server) restoreAutomaticTaskProfile(configuredID string, state automaticTaskRevertState, forwardFailed bool, progress automaticTaskProgress) error {
+	// Slow modems can require multiple command timeouts and a USB reset.
+	const profileRecoveryTimeout = 3 * time.Minute
+	var recoveryErr error
+	if forwardFailed {
+		if waiter, ok := s.devices.(esimRecoveryWaiter); ok {
+			// A lost switch reply can leave the device in detached recovery.
+			// Give that recovery its own budget before requesting another switch.
+			waitCtx, cancel := context.WithTimeout(context.Background(), profileRecoveryTimeout)
+			recoveryErr = waiter.WaitESIMRecovery(waitCtx, state.physicalID)
+			timedOut := waitCtx.Err()
+			cancel()
+			if timedOut != nil {
+				return fmt.Errorf("wait for forward profile recovery: %w", errors.Join(recoveryErr, timedOut))
+			}
+		}
+	}
+	_, physicalID, present := s.physicalForConfig(state.snapshot.config)
+	if !present {
+		return errors.Join(recoveryErr, errors.New("configured device is offline during profile restoration"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), profileRecoveryTimeout)
+	defer cancel()
+	alreadyOriginal := false
+	if forwardFailed {
+		if snap, err := s.devices.Refresh(ctx, physicalID); err == nil {
+			alreadyOriginal = strings.EqualFold(strings.TrimSpace(snap.ICCID), state.initialICCID)
+		}
+	}
+	if !alreadyOriginal {
+		if _, err := s.switchESIMProfile(ctx, configuredID, physicalID, state.initialICCID, state.initialAID); err != nil {
+			return errors.Join(recoveryErr, fmt.Errorf("failed to revert to original profile: %w", err))
+		}
+		_, physicalID, present = s.physicalForConfig(state.snapshot.config)
+		if !present {
+			return errors.New("configured device is offline after returning to original profile")
+		}
+		snap, err := s.devices.Refresh(ctx, physicalID)
+		if err != nil {
+			return fmt.Errorf("verify original profile restoration: %w", err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(snap.ICCID), state.initialICCID) {
+			return errors.New("active profile does not match original profile")
+		}
+	}
+	progress("正在恢复原卡环境与网络策略")
+	if err := s.restoreAutomaticTaskEnvironment(physicalID, state.snapshot); err != nil {
+		return fmt.Errorf("restore original profile policy: %w", err)
+	}
+	return nil
 }
 
 func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.AutomaticTask, progress automaticTaskProgress) (store.Device, device.Device, string, automaticTaskRevertState, error) {
@@ -312,6 +351,21 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 		return config, entry, physicalID, automaticTaskRevertState{}, nil
 	}
 
+	if task.RevertProfile {
+		live, err := s.devices.Refresh(ctx, physicalID)
+		if err != nil {
+			return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify original profile before switching: %w", err)
+		}
+		initialICCID = strings.TrimSpace(live.ICCID)
+		if initialICCID == "" {
+			return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, errors.New("cannot switch eSIM profile without a verified original ICCID")
+		}
+		entry.Snapshot = &live
+		if strings.EqualFold(initialICCID, strings.TrimSpace(task.ProfileICCID)) {
+			return config, entry, physicalID, automaticTaskRevertState{}, nil
+		}
+	}
+
 	initialPolicy, policyErr := s.store.CardPolicy(ctx, initialICCID)
 	if errors.Is(policyErr, store.ErrNotFound) {
 		initialPolicy = defaultCardPolicy(initialICCID)
@@ -321,15 +375,22 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 	initialSnapshot := automaticTaskEnvironmentSnapshot{config: config, policy: initialPolicy}
 
 	var initialAID string
-	if info, infoErr := s.devices.ESIMListProfiles(ctx, physicalID); infoErr == nil {
+	info, infoErr := s.devices.ESIMListProfiles(ctx, physicalID)
+	if task.RevertProfile && infoErr != nil {
+		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify original eSIM profile in profile list: %w", infoErr)
+	}
+	if infoErr == nil {
+		foundOriginal := false
 		for _, p := range info.Profiles {
 			if strings.EqualFold(strings.TrimSpace(p.ICCID), initialICCID) {
-				initialAID = strings.TrimSpace(p.AID)
+				// Profile.AID is the ISD-P application, not the ISD-R manager.
+				initialAID = strings.TrimSpace(info.AID)
+				foundOriginal = true
 				break
 			}
 		}
-		if initialAID == "" {
-			initialAID = strings.TrimSpace(info.AID)
+		if task.RevertProfile && !foundOriginal {
+			return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, errors.New("original ICCID is not in the eSIM profile list")
 		}
 	}
 
@@ -381,18 +442,18 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("enter airplane mode before profile switch: %w", err)
 	}
 	if err := s.devices.ESIMSwitchProfile(ctx, physicalID, task.ProfileICCID, task.ProfileAID); err != nil {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("switch eSIM profile: %w", err)
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: fmt.Errorf("switch eSIM profile: %w", err), retryable: false}
 	}
 	entry, physicalID, present = s.physicalForConfig(config)
 	if !present {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, errors.New("device did not recover after profile switch")
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: errors.New("device did not recover after profile switch"), retryable: false}
 	}
 	snapshot, err := s.devices.Refresh(ctx, physicalID)
 	if err != nil {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify switched profile: %w", err)
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: fmt.Errorf("verify switched profile: %w", err), retryable: false}
 	}
 	if !strings.EqualFold(strings.TrimSpace(snapshot.ICCID), strings.TrimSpace(task.ProfileICCID)) {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("profile verification failed: current ICCID is %s", firstNonEmpty(snapshot.ICCID, "unavailable"))
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: errors.New("active profile does not match the requested profile"), retryable: false}
 	}
 	dataRuntime.invalidate(config.ID, false, "disabled", "")
 	switchCompleted = true
@@ -914,17 +975,17 @@ func (s *Server) handleAutomaticTaskRunNow(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.AutomaticTask, error) {
 	var request struct {
-		Name         string               `json:"name"`
-		Enabled      bool                 `json:"enabled"`
-		DeviceID     string               `json:"device_id"`
-		ProfileICCID string               `json:"profile_iccid"`
-		ProfileAID   string               `json:"profile_aid"`
-		TaskType     string               `json:"task_type"`
-		Environment  string               `json:"environment"`
-		IntervalDays int                  `json:"interval_days"`
-		StartDate    string               `json:"start_date"`
-		RunTime      string               `json:"run_time"`
-		Timezone     string               `json:"timezone"`
+		Name               string               `json:"name"`
+		Enabled            bool                 `json:"enabled"`
+		DeviceID           string               `json:"device_id"`
+		ProfileICCID       string               `json:"profile_iccid"`
+		ProfileAID         string               `json:"profile_aid"`
+		TaskType           string               `json:"task_type"`
+		Environment        string               `json:"environment"`
+		IntervalDays       int                  `json:"interval_days"`
+		StartDate          string               `json:"start_date"`
+		RunTime            string               `json:"run_time"`
+		Timezone           string               `json:"timezone"`
 		RetryCount         int                  `json:"retry_count"`
 		Notify             bool                 `json:"notify"`
 		RevertProfile      *bool                `json:"revert_profile"`

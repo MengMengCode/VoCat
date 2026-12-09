@@ -137,7 +137,8 @@ type managedDevice struct {
 	dataSessionHandle    uint32
 	dataSessionControl   string
 	atHostSession        atHostDataSession
-	dataBackend          string // selected backend, retained while its session is disconnected
+	dataBackend          string                 // selected backend, retained while its session is disconnected
+	atBearerConfig       *atBearerConfiguration // protected by dataMu
 	dataEventCancel      context.CancelFunc
 	candidate            modem.Candidate
 	atProfile            modem.ATProfile
