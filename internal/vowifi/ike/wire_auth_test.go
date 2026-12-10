@@ -2,6 +2,7 @@ package ike
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"errors"
 	"slices"
 	"testing"
@@ -224,7 +225,7 @@ func TestFinalEAPResponderAUTHValidAndInvalidNeverAllowed(t *testing.T) {
 		"epdg.example",
 		nil,
 		nil,
-		false,
+		initialResponderAUTHPolicy{},
 	)
 	if status != vowifi.ResponderAUTHMissing || !errors.Is(err, vowifi.ErrResponderAUTHRequired) {
 		t.Fatalf("strict missing initial AUTH = status %q err %v", status, err)
@@ -239,7 +240,7 @@ func TestFinalEAPResponderAUTHValidAndInvalidNeverAllowed(t *testing.T) {
 		"epdg.example",
 		nil,
 		nil,
-		true,
+		initialResponderAUTHPolicy{allowMissing: true},
 	)
 	if status != vowifi.ResponderAUTHMissing || err != nil {
 		t.Fatalf("EAP-only deferred initial AUTH = status %q err %v", status, err)
@@ -270,15 +271,12 @@ func TestInitialResponderAUTHDefersSharedKeyMIC(t *testing.T) {
 		Type: payloadIDr,
 		Body: append([]byte{2, 0, 0, 0}, []byte("epdg.epc.mnc002.mcc515.pub.3gppnetwork.org")...),
 	}
-	// Globe's ePDG answers the first IKE_AUTH with IDr + AUTH + EAP where AUTH
-	// is a shared-key MIC and no certificate is present. That AUTH cannot be
-	// verified yet, so the exchange must continue rather than fail, and it must
-	// not be reported as verified.
 	mic := payload{Type: payloadAuth, Body: append([]byte{authMethodSharedKeyMIC, 0, 0, 0}, bytes.Repeat([]byte{0xab}, 20)...)}
 	payloads := []payload{idr, mic, {Type: payloadEAP, Body: []byte{1, 0, 0, 5, 1}}}
+	globePolicy := initialResponderAUTHPolicy{allowMissing: true, allowSharedKeyMIC: true}
 	status, responderID, err := validateInitialResponderAUTH(
 		payloads, nil, nil, negotiatedSuite{}, nil,
-		"", "weconnect.globe.com.ph", nil, nil, true,
+		"", "weconnect.globe.com.ph", nil, nil, globePolicy,
 	)
 	if err != nil {
 		t.Fatalf("shared-key MIC initial AUTH rejected: %v", err)
@@ -291,14 +289,25 @@ func TestInitialResponderAUTHDefersSharedKeyMIC(t *testing.T) {
 	}
 	status, _, err = validateInitialResponderAUTH(
 		payloads, nil, nil, negotiatedSuite{}, nil,
-		"", "weconnect.globe.com.ph", nil, nil, false,
+		"", "weconnect.globe.com.ph", nil, nil, initialResponderAUTHPolicy{allowMissing: true},
 	)
-	if status != vowifi.ResponderAUTHMissing || !errors.Is(err, vowifi.ErrResponderAUTHRequired) {
-		t.Fatalf("strict shared-key MIC initial AUTH = status %q err %v", status, err)
+	if status != vowifi.ResponderAUTHInvalid || err == nil {
+		t.Fatalf("shared-key MIC without carrier opt-in = status %q err %v", status, err)
+	}
+
+	pinned := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public()
+	for name, response := range map[string][]payload{"shared-key MIC": payloads, "missing AUTH": {idr}} {
+		status, _, err = validateInitialResponderAUTH(
+			response, nil, nil, negotiatedSuite{}, nil,
+			"", "weconnect.globe.com.ph", nil, pinned, globePolicy,
+		)
+		if status != vowifi.ResponderAUTHMissing || !errors.Is(err, vowifi.ErrResponderAUTHRequired) {
+			t.Errorf("%s with pinned responder key = status %q err %v", name, status, err)
+		}
 	}
 	if _, _, err := validateInitialResponderAUTH(
 		payloads, nil, nil, negotiatedSuite{}, nil,
-		"epdg.epc.mnc066.mcc515.pub.3gppnetwork.org", "weconnect.globe.com.ph", nil, nil, true,
+		"epdg.epc.mnc066.mcc515.pub.3gppnetwork.org", "weconnect.globe.com.ph", nil, nil, globePolicy,
 	); err == nil {
 		t.Fatal("shared-key MIC deferral accepted a mismatched ePDG identity")
 	}

@@ -130,6 +130,11 @@ func verifyEAPResponderAUTH(
 	return nil
 }
 
+type initialResponderAUTHPolicy struct {
+	allowMissing      bool
+	allowSharedKeyMIC bool
+}
+
 func validateInitialResponderAUTH(
 	payloads []payload,
 	initialResponse []byte,
@@ -140,7 +145,7 @@ func validateInitialResponderAUTH(
 	serverName string,
 	roots *x509.CertPool,
 	pinned crypto.PublicKey,
-	allowMissing bool,
+	policy initialResponderAUTHPolicy,
 ) (vowifi.ResponderAUTHStatus, payload, error) {
 	idrPayloads := payloadsOfType(payloads, payloadIDr)
 	authPayloads := payloadsOfType(payloads, payloadAuth)
@@ -148,7 +153,7 @@ func validateInitialResponderAUTH(
 		if len(idrPayloads) > 1 {
 			return vowifi.ResponderAUTHInvalid, payload{}, errors.New("ike: duplicate responder identity payload")
 		}
-		if allowMissing {
+		if policy.allowMissing && pinned == nil {
 			if len(idrPayloads) == 1 {
 				return vowifi.ResponderAUTHMissing, idrPayloads[0], nil
 			}
@@ -168,14 +173,14 @@ func validateInitialResponderAUTH(
 		return vowifi.ResponderAUTHInvalid, idr, err
 	}
 	if auth.Body[0] == authMethodSharedKeyMIC {
-		// A shared-key MIC is not a signature and has no certificate to verify
-		// it with, and the only key it could be keyed on -- the EAP MSK -- does
-		// not exist until the AKA challenge completes. Globe's ePDG sends one
-		// in the first IKE_AUTH response. Defer it to the mandatory MSK AUTH
-		// check after EAP, exactly as when the responder omits AUTH entirely.
-		if !allowMissing {
+		if !policy.allowSharedKeyMIC {
+			return vowifi.ResponderAUTHInvalid, idr, errors.New("ike: unexpected shared-key MIC in initial responder AUTH")
+		}
+		if pinned != nil {
 			return vowifi.ResponderAUTHMissing, idr, vowifi.ErrResponderAUTHRequired
 		}
+		// Some ePDGs send a shared-key MIC before the EAP MSK exists.
+		// The final IKE_AUTH must authenticate the responder with the MSK.
 		return vowifi.ResponderAUTHMissing, idr, nil
 	}
 	publicKey := pinned
