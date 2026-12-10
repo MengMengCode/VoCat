@@ -20,6 +20,10 @@ type NativeQMIController interface {
 	SetNativeQMIRadioOff(context.Context, string, bool) error
 }
 
+type nativeQMIIdentityWithMNCLengthReader interface {
+	ReadNativeQMIIdentityWithMNCLength(context.Context, string) (iccid, imsi, imei, mcc, mnc string, mncLength int, err error)
+}
+
 type NativeQMIAdapter struct {
 	controller         NativeQMIController
 	pureAirplanePolicy func(string) bool
@@ -52,11 +56,22 @@ func (adapter *NativeQMIAdapter) ReadIdentity(ctx context.Context, deviceID stri
 	if deviceID == "" {
 		return SIMIdentity{}, errors.New("vocat: native QMI device ID is required")
 	}
-	iccid, imsi, imei, mcc, mnc, err := adapter.controller.ReadNativeQMIIdentity(ctx, deviceID)
+	var (
+		iccid, imsi, imei, mcc, mnc string
+		mncLength                   int
+		err                         error
+	)
+	if reader, ok := adapter.controller.(nativeQMIIdentityWithMNCLengthReader); ok {
+		iccid, imsi, imei, mcc, mnc, mncLength, err = reader.ReadNativeQMIIdentityWithMNCLength(ctx, deviceID)
+	} else {
+		iccid, imsi, imei, mcc, mnc, err = adapter.controller.ReadNativeQMIIdentity(ctx, deviceID)
+	}
 	if err != nil {
 		return SIMIdentity{}, err
 	}
-	identity := applyAssignedCarrierRoute(SIMIdentity{ICCID: strings.TrimSpace(iccid), IMSI: strings.TrimSpace(imsi), IMEI: strings.TrimSpace(imei), HomeMCC: strings.TrimSpace(mcc), HomeMNC: strings.TrimSpace(mnc)})
+	imsi = strings.TrimSpace(imsi)
+	mcc, mnc = nativeQMIHomePLMN(imsi, strings.TrimSpace(mcc), strings.TrimSpace(mnc), mncLength)
+	identity := applyAssignedCarrierRoute(SIMIdentity{ICCID: strings.TrimSpace(iccid), IMSI: imsi, IMEI: strings.TrimSpace(imei), HomeMCC: mcc, HomeMNC: mnc})
 	if reader, ok := adapter.controller.(SIMMetadataReader); ok {
 		if metadata, metadataErr := reader.ReadSIMMetadata(ctx, deviceID); metadataErr == nil {
 			identity.SPN = strings.TrimSpace(metadata.SPN)
@@ -183,4 +198,23 @@ func (adapter *NativeQMIAdapter) Restore(ctx context.Context, deviceID string, s
 	// was online, never a packet context that was detached for VoWiFi.
 	off := snapshot.PureAirplanePolicy || snapshot.OperatingMode != 1
 	return adapter.controller.SetNativeQMIRadioOff(ctx, deviceID, off)
+}
+
+// The QMI UIM reader can return a network from EF_OPL, such as the MVNO's
+// host network. Correct same-MCC results using EF_AD or a known IMSI prefix.
+// Preserve cross-MCC results for subscriptions with a sponsored IMSI.
+func nativeQMIHomePLMN(imsi, mcc, mnc string, mncLength int) (string, string) {
+	if !validDigits(imsi, 5, 15) || mcc != imsi[:3] || mnc == "" {
+		return mcc, mnc
+	}
+	if (mncLength == 2 || mncLength == 3) && len(imsi) >= 3+mncLength {
+		return mcc, imsi[3 : 3+mncLength]
+	}
+	if strings.HasPrefix(imsi, mcc+mnc) {
+		return mcc, mnc
+	}
+	if assignedMCC, assignedMNC, ok := assignedHomePLMN(imsi); ok {
+		return assignedMCC, assignedMNC
+	}
+	return mcc, mnc
 }

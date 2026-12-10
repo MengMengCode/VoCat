@@ -31,6 +31,14 @@ func (mapper nativeQMIControllerMapper) ReadNativeQMIIdentity(ctx context.Contex
 	return mapper.Devices.ReadNativeQMIIdentity(ctx, physical)
 }
 
+func (mapper nativeQMIControllerMapper) ReadNativeQMIIdentityWithMNCLength(ctx context.Context, id string) (string, string, string, string, string, int, error) {
+	physical, err := mapper.physical(id)
+	if err != nil {
+		return "", "", "", "", "", 0, err
+	}
+	return mapper.Devices.ReadNativeQMIIdentityWithMNCLength(ctx, physical)
+}
+
 func (mapper nativeQMIControllerMapper) ReadSIMMetadata(ctx context.Context, id string) (vowifi.SIMMetadata, error) {
 	return mapper.Mapper.ReadSIMMetadata(ctx, id)
 }

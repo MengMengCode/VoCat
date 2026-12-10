@@ -474,3 +474,28 @@ func TestProfileSwitchWaitsForIdentityNestedHotSwapRecovery(t *testing.T) {
 		t.Fatal("nested identity recovery deadlocked on the profile gate")
 	}
 }
+
+type mncLengthIdentitySession struct {
+	maintenanceIdentitySession
+	adReads int
+}
+
+func (session *mncLengthIdentitySession) readSIMMNCLength(context.Context) int {
+	session.adReads++
+	return 2
+}
+
+func TestNativeQMIIdentityReturnsSIMMNCLengthWhenRequested(t *testing.T) {
+	manager, _, id := newStartedNativeQMITestManager(t)
+	session := &mncLengthIdentitySession{maintenanceIdentitySession: maintenanceIdentitySession{powered: true}}
+	manager.qmiRadioOpener = func(context.Context, string) (qmiRadioSession, error) { return session, nil }
+
+	ctx := context.Background()
+	if _, _, _, _, _, err := manager.ReadNativeQMIIdentity(ctx, id); err != nil || session.adReads != 0 {
+		t.Fatalf("identity read = %v; EF_AD reads = %d, want 0", err, session.adReads)
+	}
+	_, imsi, _, mcc, mnc, length, err := manager.ReadNativeQMIIdentityWithMNCLength(ctx, id)
+	if err != nil || imsi != "001010000000001" || mcc != "001" || mnc != "01" || length != 2 || session.adReads != 1 {
+		t.Fatalf("identity read = IMSI %s, PLMN %s/%s, length %d, error %v; EF_AD reads = %d", imsi, mcc, mnc, length, err, session.adReads)
+	}
+}
