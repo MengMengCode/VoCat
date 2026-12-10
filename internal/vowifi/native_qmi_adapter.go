@@ -56,7 +56,9 @@ func (adapter *NativeQMIAdapter) ReadIdentity(ctx context.Context, deviceID stri
 	if err != nil {
 		return SIMIdentity{}, err
 	}
-	identity := applyAssignedCarrierRoute(SIMIdentity{ICCID: strings.TrimSpace(iccid), IMSI: strings.TrimSpace(imsi), IMEI: strings.TrimSpace(imei), HomeMCC: strings.TrimSpace(mcc), HomeMNC: strings.TrimSpace(mnc)})
+	imsi = strings.TrimSpace(imsi)
+	mcc, mnc = nativeQMIHomePLMN(imsi, strings.TrimSpace(mcc), strings.TrimSpace(mnc))
+	identity := applyAssignedCarrierRoute(SIMIdentity{ICCID: strings.TrimSpace(iccid), IMSI: imsi, IMEI: strings.TrimSpace(imei), HomeMCC: mcc, HomeMNC: mnc})
 	if reader, ok := adapter.controller.(SIMMetadataReader); ok {
 		if metadata, metadataErr := reader.ReadSIMMetadata(ctx, deviceID); metadataErr == nil {
 			identity.SPN = strings.TrimSpace(metadata.SPN)
@@ -183,4 +185,30 @@ func (adapter *NativeQMIAdapter) Restore(ctx context.Context, deviceID string, s
 	// was online, never a packet context that was detached for VoWiFi.
 	off := snapshot.PureAirplanePolicy || snapshot.OperatingMode != 1
 	return adapter.controller.SetNativeQMIRadioOff(ctx, deviceID, off)
+}
+
+// nativeQMIHomePLMN corrects the home PLMN reported by the QMI UIM reader.
+// That reader prefers the first EF_OPL entry, which lists networks for name
+// display, not the subscriber's home network. An MVNO card lists its host
+// network there: Lebara UK (IMSI 234-87) carries Vodafone UK 234-15, which
+// selected the Vodafone carrier profile and ePDG, and the ePDG rejected the
+// Lebara identity with AUTHENTICATION_FAILED. When the OPL PLMN is in the
+// IMSI's own country but is not the IMSI prefix, derive the home PLMN from the
+// IMSI, as the AT reader does. A PLMN from another country is kept, so a
+// sponsored roaming IMSI can still resolve to its home brand.
+func nativeQMIHomePLMN(imsi, mcc, mnc string) (string, string) {
+	if len(imsi) < 5 || mcc == "" || mnc == "" || strings.HasPrefix(imsi, mcc+mnc) {
+		return mcc, mnc
+	}
+	if mcc != imsi[:3] {
+		return mcc, mnc
+	}
+	if assignedMCC, assignedMNC, ok := assignedHomePLMN(imsi); ok {
+		return assignedMCC, assignedMNC
+	}
+	length := len(mnc)
+	if length < 2 || length > 3 || len(imsi) < 3+length {
+		length = 2
+	}
+	return imsi[:3], imsi[3 : 3+length]
 }
