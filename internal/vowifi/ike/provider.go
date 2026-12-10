@@ -381,7 +381,10 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 		serverName,
 		provider.config.RootCAs,
 		provider.config.ResponderPublicKey,
-		true, // Some ePDGs, including O2 Germany, implicitly defer AUTH without accepting the RFC 5998 notify.
+		initialResponderAUTHPolicy{
+			allowMissing:      true, // Some ePDGs implicitly defer AUTH without accepting the RFC 5998 notify.
+			allowSharedKeyMIC: carrierProfile.AllowInitialSharedKeyMIC,
+		},
 	)
 	if err != nil {
 		return nil, err

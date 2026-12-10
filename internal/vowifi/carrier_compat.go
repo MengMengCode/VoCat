@@ -36,6 +36,7 @@ type CarrierProfile struct {
 	EPDG                               string
 	IKEProposal                        string
 	AdvertiseEAPOnly                   bool
+	AllowInitialSharedKeyMIC           bool
 	AllowSMSWithoutContactConfirmation bool
 	IMSRegisterOptions                 IMSRegisterOptions
 	IMSTransport                       string
@@ -149,8 +150,9 @@ type carrierProfileEPDG struct {
 }
 
 type carrierProfileIKE struct {
-	Proposal         string `json:"proposal,omitempty"`
-	AdvertiseEAPOnly *bool  `json:"advertise_eap_only,omitempty"`
+	Proposal                 string `json:"proposal,omitempty"`
+	AdvertiseEAPOnly         *bool  `json:"advertise_eap_only,omitempty"`
+	AllowInitialSharedKeyMIC bool   `json:"allow_initial_shared_key_mic,omitempty"`
 }
 
 type carrierProfileIMS struct {
@@ -679,6 +681,7 @@ func applyCarrierProfileRule(base CarrierProfile, rule carrierProfileRule, sourc
 	if rule.IKE.AdvertiseEAPOnly != nil {
 		base.AdvertiseEAPOnly = *rule.IKE.AdvertiseEAPOnly
 	}
+	base.AllowInitialSharedKeyMIC = rule.IKE.AllowInitialSharedKeyMIC
 	if value := strings.ToLower(strings.TrimSpace(rule.IMS.Transport)); value != "" {
 		base.IMSTransport = value
 	}
