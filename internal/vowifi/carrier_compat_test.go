@@ -123,6 +123,26 @@ func TestResolveCarrierProfileGiffgaffIMSHeaders(t *testing.T) {
 	}
 }
 
+func TestResolveCarrierProfileGlobeInitialSharedKeyMIC(t *testing.T) {
+	globe := SIMIdentity{IMSI: "515020000000001", HomeMCC: "515", HomeMNC: "02", ICCID: "8963420000000000001"}
+	profile := ResolveCarrierProfile(globe)
+	if profile.ID != "globe-ph-51502" || !profile.AllowInitialSharedKeyMIC || profile.AdvertiseEAPOnly ||
+		profile.EPDG != "weconnect.globe.com.ph" || profile.PANIEnabled == nil || *profile.PANIEnabled {
+		t.Fatalf("Globe profile = %#v", profile)
+	}
+
+	for name, identity := range map[string]SIMIdentity{
+		"different issuer": {IMSI: globe.IMSI, HomeMCC: globe.HomeMCC, HomeMNC: globe.HomeMNC, ICCID: "8963990000000000001"},
+		"missing issuer":   {IMSI: globe.IMSI, HomeMCC: globe.HomeMCC, HomeMNC: globe.HomeMNC},
+		"missing HPLMN":    {IMSI: globe.IMSI, ICCID: globe.ICCID},
+		"different HPLMN":  {IMSI: "515030000000001", HomeMCC: "515", HomeMNC: "03", ICCID: globe.ICCID},
+	} {
+		if profile := ResolveCarrierProfile(identity); profile.AllowInitialSharedKeyMIC {
+			t.Errorf("%s unexpectedly enabled initial shared-key MIC via %s", name, profile.ID)
+		}
+	}
+}
+
 // TestResolveCarrierProfileUltraMobileIMS locks the live-validated ePDG and
 // REGISTER Contact capabilities to the Ultra Mobile carrier selector.
 func TestResolveCarrierProfileUltraMobileIMS(t *testing.T) {

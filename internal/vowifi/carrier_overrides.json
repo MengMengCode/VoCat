@@ -18,6 +18,27 @@
       }
     },
     {
+      "id": "globe-ph-51502",
+      "match": {
+        "home_plmns": ["51502"],
+        "require_home_plmn": true,
+        "require_iccid": true,
+        "iccid_prefixes": ["896342"]
+      },
+      "epdg": {
+        "hostname": "weconnect.globe.com.ph"
+      },
+      "ike": {
+        "proposal": "modern",
+        "advertise_eap_only": false,
+        "allow_initial_shared_key_mic": true
+      },
+      "ims": {
+        "ipsec_encryption": "aes-cbc",
+        "pani_enabled": false
+      }
+    },
+    {
       "id": "ipcc-ultramint-mobile-310260",
       "match_any": [
         { "home_plmns": ["310260"], "gid1_prefixes": ["4153"] },
