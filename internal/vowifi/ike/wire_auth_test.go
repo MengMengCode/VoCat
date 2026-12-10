@@ -264,3 +264,42 @@ func TestConfigurationIPv6PrefixIsMandatoryAndPreserved(t *testing.T) {
 		t.Fatal("16-byte INTERNAL_IP6_ADDRESS without prefix was accepted")
 	}
 }
+
+func TestInitialResponderAUTHDefersSharedKeyMIC(t *testing.T) {
+	idr := payload{
+		Type: payloadIDr,
+		Body: append([]byte{2, 0, 0, 0}, []byte("epdg.epc.mnc002.mcc515.pub.3gppnetwork.org")...),
+	}
+	// Globe's ePDG answers the first IKE_AUTH with IDr + AUTH + EAP where AUTH
+	// is a shared-key MIC and no certificate is present. That AUTH cannot be
+	// verified yet, so the exchange must continue rather than fail, and it must
+	// not be reported as verified.
+	mic := payload{Type: payloadAuth, Body: append([]byte{authMethodSharedKeyMIC, 0, 0, 0}, bytes.Repeat([]byte{0xab}, 20)...)}
+	payloads := []payload{idr, mic, {Type: payloadEAP, Body: []byte{1, 0, 0, 5, 1}}}
+	status, responderID, err := validateInitialResponderAUTH(
+		payloads, nil, nil, negotiatedSuite{}, nil,
+		"", "weconnect.globe.com.ph", nil, nil, true,
+	)
+	if err != nil {
+		t.Fatalf("shared-key MIC initial AUTH rejected: %v", err)
+	}
+	if status != vowifi.ResponderAUTHMissing {
+		t.Fatalf("responder AUTH status = %q, want %q", status, vowifi.ResponderAUTHMissing)
+	}
+	if !bytes.Equal(responderID.Body, idr.Body) {
+		t.Fatalf("responder IDr = %#v, want the initial IDr for the final AUTH transcript", responderID)
+	}
+	status, _, err = validateInitialResponderAUTH(
+		payloads, nil, nil, negotiatedSuite{}, nil,
+		"", "weconnect.globe.com.ph", nil, nil, false,
+	)
+	if status != vowifi.ResponderAUTHMissing || !errors.Is(err, vowifi.ErrResponderAUTHRequired) {
+		t.Fatalf("strict shared-key MIC initial AUTH = status %q err %v", status, err)
+	}
+	if _, _, err := validateInitialResponderAUTH(
+		payloads, nil, nil, negotiatedSuite{}, nil,
+		"epdg.epc.mnc066.mcc515.pub.3gppnetwork.org", "weconnect.globe.com.ph", nil, nil, true,
+	); err == nil {
+		t.Fatal("shared-key MIC deferral accepted a mismatched ePDG identity")
+	}
+}

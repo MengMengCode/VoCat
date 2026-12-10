@@ -167,6 +167,17 @@ func validateInitialResponderAUTH(
 	if err := validateFQDNIDr(idr, expectedIDr, "initial ePDG"); err != nil {
 		return vowifi.ResponderAUTHInvalid, idr, err
 	}
+	if auth.Body[0] == authMethodSharedKeyMIC {
+		// A shared-key MIC is not a signature and has no certificate to verify
+		// it with, and the only key it could be keyed on -- the EAP MSK -- does
+		// not exist until the AKA challenge completes. Globe's ePDG sends one
+		// in the first IKE_AUTH response. Defer it to the mandatory MSK AUTH
+		// check after EAP, exactly as when the responder omits AUTH entirely.
+		if !allowMissing {
+			return vowifi.ResponderAUTHMissing, idr, vowifi.ErrResponderAUTHRequired
+		}
+		return vowifi.ResponderAUTHMissing, idr, nil
+	}
 	publicKey := pinned
 	if publicKey == nil {
 		certificates, err := parseResponderCertificates(payloads)

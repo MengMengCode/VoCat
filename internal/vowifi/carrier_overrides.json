@@ -16,6 +16,23 @@
           "instance_id_fallback": "zero-imei"
         }
       }
+    },
+    {
+      "id": "globe-ph-51502",
+      "match": {
+        "home_plmns": ["51502"],
+        "iccid_prefixes": ["896342"]
+      },
+      "epdg": {
+        "hostname": "weconnect.globe.com.ph"
+      },
+      "ike": {
+        "proposal": "modern",
+        "advertise_eap_only": false
+      },
+      "ims": {
+        "ipsec_encryption": "aes-cbc"
+      }
     }
   ]
 }
