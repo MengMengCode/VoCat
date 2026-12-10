@@ -151,6 +151,41 @@ func TestResolveCarrierProfileUltraMobileIMS(t *testing.T) {
 	}
 }
 
+// TestResolveCarrierProfileUltraMobileKeepsSubscriberHomePLMN covers the
+// 310/260 Ultra subscription. The 310/240 rewrite above exists for legacy
+// Ultra SIMs; applying it to a 310/260 subscriber makes the EAP NAI realm
+// (mnc240) disagree with the IMSI (310260), so the ePDG authenticates the
+// subscriber but its P-GW cannot allocate an IMS address, answering
+// INTERNAL_ADDRESS_FAILURE (Notify 36).
+func TestResolveCarrierProfileUltraMobileKeepsSubscriberHomePLMN(t *testing.T) {
+	profile := ResolveCarrierProfile(SIMIdentity{
+		IMSI: "310260000000001", HomeMCC: "310", HomeMNC: "260", GID1: "4153",
+	})
+	if profile.ID != "ipcc-ultramint-mobile-310260" {
+		t.Fatalf("Ultra Mobile profile = %q, want the 310/260 rule", profile.ID)
+	}
+	if profile.RouteMCC != "310" || profile.RouteMNC != "260" {
+		t.Fatalf("EAP realm route = %s/%s, want the subscriber's own 310/260",
+			profile.RouteMCC, profile.RouteMNC)
+	}
+	if profile.EPDG != "ss.epdg.epc.mnc260.mcc310.pub.3gppnetwork.org" {
+		t.Fatalf("Ultra Mobile ePDG = %q, want the MNC 260 endpoint", profile.EPDG)
+	}
+	// The MNC 260 endpoint is the one every other T-Mobile MVNO profile uses.
+	wantTags := []string{
+		`+g.3gpp.accesstype="wlan1"`,
+		"+g.3gpp.smsip-msisdnless",
+		"+g.3gpp.smsip-msisdn-less",
+	}
+	if got := profile.IMSRegisterOptions.ContactExtraTags; !slices.Equal(got, wantTags) {
+		t.Fatalf("Ultra Mobile Contact tags = %#v, want %#v", got, wantTags)
+	}
+	if profile.IMSIPSecEncryption != "aes-cbc" || profile.IKEProposal != IKEProposalModern {
+		t.Fatalf("Ultra Mobile IMS/IKE policy = %q/%q",
+			profile.IMSIPSecEncryption, profile.IKEProposal)
+	}
+}
+
 func TestResolveCarrierProfileATT(t *testing.T) {
 	profile := ResolveCarrierProfile(SIMIdentity{
 		ICCID: "8901410000000000001", IMSI: "310410000000001", HomeMCC: "310", HomeMNC: "410",
