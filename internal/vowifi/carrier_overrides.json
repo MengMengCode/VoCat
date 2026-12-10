@@ -16,6 +16,33 @@
           "instance_id_fallback": "zero-imei"
         }
       }
+    },
+    {
+      "id": "ipcc-ultramint-mobile-310260",
+      "match_any": [
+        { "home_plmns": ["310260"], "gid1_prefixes": ["4153"] },
+        { "home_plmns": ["310260"], "gid1_prefixes": ["6132"] },
+        { "home_plmns": ["310260"], "gid1_prefixes": ["354D"] },
+        { "home_plmns": ["310260"], "gid1_prefixes": ["364D"] },
+        { "home_plmns": ["310260"], "gid1_prefixes": ["756D"] },
+        { "home_plmns": ["310260"], "gid1_prefixes": ["4154"] }
+      ],
+      "epdg": {
+        "hostname": "ss.epdg.epc.mnc260.mcc310.pub.3gppnetwork.org"
+      },
+      "ike": {
+        "proposal": "modern"
+      },
+      "ims": {
+        "ipsec_encryption": "aes-cbc",
+        "register_options": {
+          "contact_extra_tags": [
+            "+g.3gpp.accesstype=\"wlan1\"",
+            "+g.3gpp.smsip-msisdnless",
+            "+g.3gpp.smsip-msisdn-less"
+          ]
+        }
+      }
     }
   ]
 }

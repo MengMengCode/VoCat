@@ -34,6 +34,17 @@ func (manager *Manager) withNativeQMIVoWiFiSession(ctx context.Context, id strin
 // port exists, first wake the SIM interface in RF-off mode before taking the
 // QMI lease. Primitive return values keep device independent from VoWiFi.
 func (manager *Manager) ReadNativeQMIIdentity(ctx context.Context, id string) (iccid, imsi, imei, mcc, mnc string, err error) {
+	iccid, imsi, imei, mcc, mnc, _, err = manager.readNativeQMIIdentity(ctx, id, false)
+	return
+}
+
+// ReadNativeQMIIdentityWithMNCLength reads EF_AD under the same lease as the IMSI.
+// The length is zero when EF_AD is unavailable or the reported MCC differs.
+func (manager *Manager) ReadNativeQMIIdentityWithMNCLength(ctx context.Context, id string) (iccid, imsi, imei, mcc, mnc string, mncLength int, err error) {
+	return manager.readNativeQMIIdentity(ctx, id, true)
+}
+
+func (manager *Manager) readNativeQMIIdentity(ctx context.Context, id string, readMNCLength bool) (iccid, imsi, imei, mcc, mnc string, mncLength int, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -83,6 +94,14 @@ func (manager *Manager) ReadNativeQMIIdentity(ctx context.Context, id string) (i
 		}
 		if mcc, mnc, err = session.GetNativeMCCMNC(ctx); err != nil {
 			return fmt.Errorf("read QMI home PLMN: %w", err)
+		}
+		if readMNCLength && len(imsi) >= 5 && mcc == imsi[:3] {
+			if reader, ok := session.(interface{ readSIMMNCLength(context.Context) int }); ok {
+				adContext, cancelAD := context.WithTimeout(ctx, 3*time.Second)
+				mncLength = reader.readSIMMNCLength(adContext)
+				cancelAD()
+				return ctx.Err()
+			}
 		}
 		return nil
 	})

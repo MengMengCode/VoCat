@@ -700,22 +700,26 @@ func TestAssignedHomePLMNIncludesLebaraUKCores(t *testing.T) {
 func TestNativeQMIHomePLMNPrefersIMSIOverSameCountryOPLHost(t *testing.T) {
 	tests := map[string]struct {
 		imsi, mcc, mnc string
+		mncLength      int
 		want           string
 	}{
-		"Lebara UK lists Vodafone UK in OPL":     {"234870000000001", "234", "15", "234/87"},
-		"matching OPL is kept":                   {"234150123456789", "234", "15", "234/15"},
-		"other country is kept":                  {"204040000000001", "234", "87", "234/87"},
-		"unknown MVNO uses the OPL MNC length":   {"234500123456789", "234", "15", "234/50"},
-		"three-digit OPL MNC length is honoured": {"310410123456789", "310", "280", "310/410"},
-		"empty OPL result passes through":        {"234870000000001", "", "", "/"},
+		"Lebara UK known prefix without EF_AD":        {"234870000000001", "234", "15", 0, "234/87"},
+		"matching OPL without EF_AD is kept":          {"234150123456789", "234", "15", 0, "234/15"},
+		"cross-MCC sponsor is kept":                   {"204040000000001", "234", "87", 2, "234/87"},
+		"unknown prefix without EF_AD keeps OPL":      {"405840000000001", "405", "51", 0, "405/51"},
+		"three-digit EF_AD with two-digit OPL":        {"405840000000001", "405", "51", 3, "405/840"},
+		"two-digit EF_AD with three-digit OPL":        {"405510000000001", "405", "840", 2, "405/51"},
+		"EF_AD resolves an overlapping OPL prefix":    {"310280000000001", "310", "28", 3, "310/280"},
+		"empty OPL result passes through":             {"234870000000001", "", "", 0, "/"},
+		"truncated IMSI cannot use three-digit EF_AD": {"40584", "405", "51", 3, "405/51"},
 	}
 	for name, test := range tests {
-		mcc, mnc := nativeQMIHomePLMN(test.imsi, test.mcc, test.mnc)
+		mcc, mnc := nativeQMIHomePLMN(test.imsi, test.mcc, test.mnc, test.mncLength)
 		if got := mcc + "/" + mnc; got != test.want {
 			t.Errorf("%s: nativeQMIHomePLMN = %q, want %q", name, got, test.want)
 		}
 	}
-	mcc, mnc := nativeQMIHomePLMN("234870000000001", "234", "15")
+	mcc, mnc := nativeQMIHomePLMN("234870000000001", "234", "15", 0)
 	identity := applyAssignedCarrierRoute(SIMIdentity{
 		ICCID: "8944160000000000001", IMSI: "234870000000001", HomeMCC: mcc, HomeMNC: mnc,
 	})
@@ -724,6 +728,35 @@ func TestNativeQMIHomePLMNPrefersIMSIOverSameCountryOPLHost(t *testing.T) {
 	}
 	if want := "epdg.epc.mnc087.mcc234.pub.3gppnetwork.org"; identity.EPDG != want {
 		t.Fatalf("ePDG = %q, want %q", identity.EPDG, want)
+	}
+}
+
+type nativeQMIIdentityFixture struct {
+	NativeQMIController
+	imsi string
+}
+
+func (fixture nativeQMIIdentityFixture) ReadNativeQMIIdentityWithMNCLength(context.Context, string) (string, string, string, string, string, int, error) {
+	return "8900000000000000001", fixture.imsi, "000000000000001", "310", "240", 3, nil
+}
+
+func (fixture nativeQMIIdentityFixture) ReadSIMMetadata(context.Context, string) (SIMMetadata, error) {
+	return SIMMetadata{GID1: "4153FFFF"}, nil
+}
+
+func TestNativeQMIIdentityRoutesUltraMobileUsingSIMMNCLength(t *testing.T) {
+	for _, test := range []struct{ imsi, mnc, epdg string }{
+		{"310260000000001", "260", "ss.epdg.epc.mnc260.mcc310.pub.3gppnetwork.org"},
+		{"310240000000001", "240", "epdg.epc.mnc240.mcc310.pub.3gppnetwork.org"},
+	} {
+		adapter, err := NewNativeQMIAdapter(nativeQMIIdentityFixture{imsi: test.imsi}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, err := adapter.ReadIdentity(context.Background(), "qmi")
+		if err != nil || identity.HomeMCC != "310" || identity.HomeMNC != test.mnc || identity.EPDG != test.epdg {
+			t.Errorf("IMSI %s: home PLMN %s/%s, ePDG %q, error %v", test.imsi, identity.HomeMCC, identity.HomeMNC, identity.EPDG, err)
+		}
 	}
 }
 

@@ -244,6 +244,27 @@ func (session *productionQMIRadioSession) GetNativeMCCMNC(ctx context.Context) (
 	return uim.GetNativeMCCMNC(ctx)
 }
 
+func (session *productionQMIRadioSession) readSIMMNCLength(ctx context.Context) int {
+	uim, err := session.uimService(ctx)
+	if err != nil {
+		return 0
+	}
+	const efAD = 0x6FAD
+	// Try ADF USIM, DF GSM, and the provisioning session's default path.
+	for _, path := range [][]byte{{0x00, 0x3F, 0xFF, 0x7F}, {0x20, 0x7F}, nil} {
+		data, err := uim.ReadTransparent(ctx, efAD, path)
+		if err == nil && len(data) >= 4 {
+			if length := int(data[3] & 0x0f); length == 2 || length == 3 {
+				return length
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return 0
+}
+
 func (session *productionQMIRadioSession) GetUSIMAID(ctx context.Context) ([]byte, error) {
 	uim, err := session.uimService(ctx)
 	if err != nil {

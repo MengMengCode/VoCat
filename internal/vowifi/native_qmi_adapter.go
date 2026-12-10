@@ -20,6 +20,10 @@ type NativeQMIController interface {
 	SetNativeQMIRadioOff(context.Context, string, bool) error
 }
 
+type nativeQMIIdentityWithMNCLengthReader interface {
+	ReadNativeQMIIdentityWithMNCLength(context.Context, string) (iccid, imsi, imei, mcc, mnc string, mncLength int, err error)
+}
+
 type NativeQMIAdapter struct {
 	controller         NativeQMIController
 	pureAirplanePolicy func(string) bool
@@ -52,12 +56,21 @@ func (adapter *NativeQMIAdapter) ReadIdentity(ctx context.Context, deviceID stri
 	if deviceID == "" {
 		return SIMIdentity{}, errors.New("vocat: native QMI device ID is required")
 	}
-	iccid, imsi, imei, mcc, mnc, err := adapter.controller.ReadNativeQMIIdentity(ctx, deviceID)
+	var (
+		iccid, imsi, imei, mcc, mnc string
+		mncLength                   int
+		err                         error
+	)
+	if reader, ok := adapter.controller.(nativeQMIIdentityWithMNCLengthReader); ok {
+		iccid, imsi, imei, mcc, mnc, mncLength, err = reader.ReadNativeQMIIdentityWithMNCLength(ctx, deviceID)
+	} else {
+		iccid, imsi, imei, mcc, mnc, err = adapter.controller.ReadNativeQMIIdentity(ctx, deviceID)
+	}
 	if err != nil {
 		return SIMIdentity{}, err
 	}
 	imsi = strings.TrimSpace(imsi)
-	mcc, mnc = nativeQMIHomePLMN(imsi, strings.TrimSpace(mcc), strings.TrimSpace(mnc))
+	mcc, mnc = nativeQMIHomePLMN(imsi, strings.TrimSpace(mcc), strings.TrimSpace(mnc), mncLength)
 	identity := applyAssignedCarrierRoute(SIMIdentity{ICCID: strings.TrimSpace(iccid), IMSI: imsi, IMEI: strings.TrimSpace(imei), HomeMCC: mcc, HomeMNC: mnc})
 	if reader, ok := adapter.controller.(SIMMetadataReader); ok {
 		if metadata, metadataErr := reader.ReadSIMMetadata(ctx, deviceID); metadataErr == nil {
@@ -187,28 +200,21 @@ func (adapter *NativeQMIAdapter) Restore(ctx context.Context, deviceID string, s
 	return adapter.controller.SetNativeQMIRadioOff(ctx, deviceID, off)
 }
 
-// nativeQMIHomePLMN corrects the home PLMN reported by the QMI UIM reader.
-// That reader prefers the first EF_OPL entry, which lists networks for name
-// display, not the subscriber's home network. An MVNO card lists its host
-// network there: Lebara UK (IMSI 234-87) carries Vodafone UK 234-15, which
-// selected the Vodafone carrier profile and ePDG, and the ePDG rejected the
-// Lebara identity with AUTHENTICATION_FAILED. When the OPL PLMN is in the
-// IMSI's own country but is not the IMSI prefix, derive the home PLMN from the
-// IMSI, as the AT reader does. A PLMN from another country is kept, so a
-// sponsored roaming IMSI can still resolve to its home brand.
-func nativeQMIHomePLMN(imsi, mcc, mnc string) (string, string) {
-	if len(imsi) < 5 || mcc == "" || mnc == "" || strings.HasPrefix(imsi, mcc+mnc) {
+// The QMI UIM reader can return a network from EF_OPL, such as the MVNO's
+// host network. Correct same-MCC results using EF_AD or a known IMSI prefix.
+// Preserve cross-MCC results for subscriptions with a sponsored IMSI.
+func nativeQMIHomePLMN(imsi, mcc, mnc string, mncLength int) (string, string) {
+	if !validDigits(imsi, 5, 15) || mcc != imsi[:3] || mnc == "" {
 		return mcc, mnc
 	}
-	if mcc != imsi[:3] {
+	if (mncLength == 2 || mncLength == 3) && len(imsi) >= 3+mncLength {
+		return mcc, imsi[3 : 3+mncLength]
+	}
+	if strings.HasPrefix(imsi, mcc+mnc) {
 		return mcc, mnc
 	}
 	if assignedMCC, assignedMNC, ok := assignedHomePLMN(imsi); ok {
 		return assignedMCC, assignedMNC
 	}
-	length := len(mnc)
-	if length < 2 || length > 3 || len(imsi) < 3+length {
-		length = 2
-	}
-	return imsi[:3], imsi[3 : 3+length]
+	return mcc, mnc
 }
