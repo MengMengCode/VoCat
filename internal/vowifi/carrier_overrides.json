@@ -31,7 +31,8 @@
         "advertise_eap_only": false
       },
       "ims": {
-        "ipsec_encryption": "aes-cbc"
+        "ipsec_encryption": "aes-cbc",
+        "pani_enabled": false
       }
     }
   ]
