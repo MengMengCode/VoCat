@@ -1598,8 +1598,12 @@ func (manager *Manager) refreshAfterProfileSwitchContext(parent context.Context,
 	if err := waitNativeQMIRecovery(parent, settle); err != nil {
 		return err
 	}
+	refreshTimeout := manager.longTimeout
+	if refreshTimeout < manager.commandTimeout*2 {
+		refreshTimeout = manager.commandTimeout * 2
+	}
 	for attempt := 0; attempt < attempts; attempt++ {
-		ctx, cancel := context.WithTimeout(parent, manager.commandTimeout*2)
+		ctx, cancel := context.WithTimeout(parent, refreshTimeout)
 		_, err := manager.Refresh(ctx, id)
 		cancel()
 		if err == nil {
