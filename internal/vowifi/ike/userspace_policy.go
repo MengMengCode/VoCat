@@ -2,6 +2,17 @@ package ike
 
 import "encoding/binary"
 
+func openUserspaceInbound(tunnel *espTunnel, receivers *incomingRTPReceivers, packet []byte) ([]byte, error) {
+	cleartext, err := tunnel.open(packet)
+	if err != nil {
+		return nil, err
+	}
+	if !userspaceInboundPacketAllowed(cleartext) || receivers.dispatch(cleartext) {
+		return nil, nil
+	}
+	return cleartext, nil
+}
+
 // userspaceOutboundPacketAllowed constrains the host-side TUN to addresses
 // assigned by IKE, even when the peer negotiated wildcard traffic selectors.
 func userspaceOutboundPacketAllowed(packet []byte, config ChildSAConfig) bool {

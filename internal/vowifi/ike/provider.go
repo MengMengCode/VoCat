@@ -1106,6 +1106,26 @@ func (session *Session) Failures() <-chan error {
 	return nil
 }
 
+// RegisterIncomingRTP directs authenticated UDP traffic to a receiver on a
+// user-space tunnel. Local must be the address of the bound UDP socket. Deliver
+// must return promptly and treat payload as read-only for the duration of the
+// call. Returning false preserves normal TUN delivery. Unregister waits for an
+// in-progress delivery and must be called outside the delivery function.
+func (session *Session) RegisterIncomingRTP(
+	local *net.UDPAddr,
+	deliver func(source *net.UDPAddr, payload []byte) bool,
+) (unregister func(), ok bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	child, ok := session.child.(interface {
+		registerIncomingRTP(*net.UDPAddr, func(*net.UDPAddr, []byte) bool) (func(), bool)
+	})
+	if !ok || session.closed {
+		return nil, false
+	}
+	return child.registerIncomingRTP(local, deliver)
+}
+
 func (session *Session) Close(ctx context.Context) error {
 	session.mu.Lock()
 	if session.closed {

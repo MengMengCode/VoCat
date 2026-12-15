@@ -159,19 +159,6 @@ func TestSplitTelegramArgumentsPreservesMessageBody(t *testing.T) {
 	}
 }
 
-func TestValidTelegramDialNumber(t *testing.T) {
-	for _, value := range []string{"10086", "+447700900123", "12345678901234567890"} {
-		if !validTelegramDialNumber(value) {
-			t.Errorf("validTelegramDialNumber(%q) = false", value)
-		}
-	}
-	for _, value := range []string{"12", "+", "123;ATH", "12 34", "123456789012345678901"} {
-		if validTelegramDialNumber(value) {
-			t.Errorf("validTelegramDialNumber(%q) = true", value)
-		}
-	}
-}
-
 func TestResolveTelegramPhoneNumberPrefersCurrentSIMAssociation(t *testing.T) {
 	snapshot := &device.Snapshot{
 		ICCID: "89441000400128013903",
@@ -417,122 +404,35 @@ func TestTelegramCallTransportDoesNotFallBackFromUnreadyVoWiFi(t *testing.T) {
 	}
 }
 
-func TestTelegramTimedVoWiFiCallUsesIMSAndHangsUpByCallID(t *testing.T) {
-	controller := &telegramTestCallController{state: vowifi.State{IMSReady: true}}
-	controller.dialResult = vowifi.Call{ID: "ims-call-1", Number: "+447700900123", Direction: "outgoing", State: "dialing"}
-	controller.calls = []vowifi.Call{{ID: "ims-call-1", Number: "+447700900123", Direction: "outgoing", State: "active"}}
-	bot := &telegramBot{server: &Server{vowifi: controller}}
-	result, err := bot.executeTimedVoWiFiCall(context.Background(), telegramRuntimeConfig{}, telegramPendingAction{
-		DeviceID: "EC20", Argument: "+447700900123", Duration: 20 * time.Millisecond,
-	}, controller)
-	if err != nil || !strings.Contains(result, "已接通") {
-		t.Fatalf("timed VoWiFi result = %q, %v", result, err)
-	}
-	if controller.dialed != "+447700900123" || len(controller.hungUp) != 1 || controller.hungUp[0] != "ims-call-1" {
-		t.Fatalf("IMS actions dial=%q hangup=%#v", controller.dialed, controller.hungUp)
-	}
-}
-
-func TestTelegramTimedCellularCallUsesATDCLCCAndATH(t *testing.T) {
-	commands := make([]string, 0, 3)
-	devices := fakeDeviceController{atHandler: func(command string) (modem.Response, error) {
-		commands = append(commands, command)
-		switch {
-		case strings.HasPrefix(command, "ATD"):
-			return modem.Response{Final: "OK"}, nil
-		case command == "AT+CLCC":
-			return modem.Response{Lines: []string{`+CLCC: 1,0,2,0,0,"+447700900123",145`}, Final: "OK"}, nil
-		case command == "ATH":
-			return modem.Response{Final: "OK"}, nil
-		default:
-			return modem.Response{}, errors.New("unexpected command")
-		}
-	}}
-	bot := &telegramBot{server: &Server{devices: devices}}
-	// Reject notification delivery locally so network latency cannot consume
-	// the short call duration this AT transcript exercises.
-	result, err := bot.executeTimedCellularCall(context.Background(), telegramRuntimeConfig{BaseURL: "://invalid"}, telegramPendingAction{
-		DeviceID: "EC20", Argument: "+447700900123", Duration: 20 * time.Millisecond,
-	}, "physical")
-	if err != nil || !strings.Contains(result, "正在拨号") {
-		t.Fatalf("timed cellular result = %q, %v", result, err)
-	}
-	joined := strings.Join(commands, ",")
-	for _, expected := range []string{"ATD+447700900123;", "AT+CLCC", "ATH"} {
-		if !strings.Contains(joined, expected) {
-			t.Fatalf("commands %q omit %q", joined, expected)
-		}
-	}
-}
-
-// Firmware without a call-list implementation cannot confirm a timed call or
-// an answer. The dial and answer commands must not reach the modem; the
-// hangup still goes out over the air and only skips the confirmation.
 func TestTelegramCellularActionsRespectMissingCLCC(t *testing.T) {
-	commands := make([]string, 0, 4)
-	devices := clccCapabilityController{
-		supportsCLCC: false,
+	devices := manualCellularCallTestController{
 		fakeDeviceController: fakeDeviceController{atHandler: func(command string) (modem.Response, error) {
-			commands = append(commands, command)
-			return modem.Response{Final: "OK"}, nil
+			t.Fatalf("issued unguarded command %q", command)
+			return modem.Response{}, nil
 		}},
+		apply: func(_ context.Context, _ string, _ int, _ bool) error {
+			return device.ErrCellularCallControlUnavailable
+		},
 	}
 	bot := &telegramBot{server: &Server{devices: devices}}
-
-	if _, err := bot.executeTimedCellularCall(context.Background(), telegramRuntimeConfig{}, telegramPendingAction{
-		DeviceID: "ZXIC", Argument: "+447700900123", Duration: 20 * time.Millisecond,
-	}, "physical"); err == nil {
-		t.Fatal("timed cellular call returned no error for firmware without AT+CLCC")
-	}
-	if _, err := bot.executeSimpleCellularCallAction(context.Background(), "physical", "answer"); err == nil {
-		t.Fatal("answer returned no error for firmware without AT+CLCC")
-	}
-	for _, command := range commands {
-		if strings.HasPrefix(command, "ATD") || command == "ATA" {
-			t.Fatalf("issued %q for firmware without AT+CLCC", command)
+	for _, action := range []string{"answer", "hangup"} {
+		if _, err := bot.executeSimpleCellularCallAction(context.Background(), "physical", action); err == nil || !strings.Contains(err.Error(), "AT+CLCC") {
+			t.Fatalf("%s without AT+CLCC = %v, want capability error", action, err)
 		}
-	}
-
-	// The hangup itself does not need the call list.
-	result, err := bot.executeSimpleCellularCallAction(context.Background(), "physical", "hangup")
-	if err != nil {
-		t.Fatalf("hangup for firmware without AT+CLCC: %v", err)
-	}
-	if !strings.Contains(result, "ATH") {
-		t.Fatalf("hangup result = %q, want the ATH confirmation", result)
-	}
-	joined := strings.Join(commands, ",")
-	if !strings.Contains(joined, "ATH") {
-		t.Fatalf("commands %q omit ATH", joined)
-	}
-	if strings.Contains(joined, "AT+CLCC") {
-		t.Fatalf("commands %q query the call list of firmware without AT+CLCC", joined)
 	}
 }
 
 func TestTelegramVoWiFiFailureIncludesSIPDiagnostic(t *testing.T) {
-	err := telegramVoWiFiCallFailure(vowifi.Call{State: "failed", SIPCode: 403, Reason: "Forbidden"})
-	if !strings.Contains(err.Error(), "SIP 403") || !strings.Contains(err.Error(), "Forbidden") {
-		t.Fatalf("VoWiFi diagnostic = %q", err)
-	}
-}
-
-func TestTelegramVoWiFi487IsReportedAsCancelledOutcome(t *testing.T) {
-	result, err := telegramVoWiFiCallOutcome("888", vowifi.Call{
-		State: "failed", SIPCode: 487, Reason: "Request Terminated",
-	})
-	if err != nil || !strings.Contains(result, "取消或终止") || !strings.Contains(result, "SIP 487") {
-		t.Fatalf("487 outcome = %q, %v", result, err)
+	diagnostic := telegramSIPDiagnostic(vowifi.Call{State: "failed", SIPCode: 403, Reason: "Forbidden"})
+	if !strings.Contains(diagnostic, "SIP 403") || !strings.Contains(diagnostic, "Forbidden") {
+		t.Fatalf("VoWiFi diagnostic = %q", diagnostic)
 	}
 }
 
 type telegramTestCallController struct {
-	state      vowifi.State
-	calls      []vowifi.Call
-	dialResult vowifi.Call
-	dialErr    error
-	dialed     string
-	hungUp     []string
+	state  vowifi.State
+	calls  []vowifi.Call
+	hungUp []string
 }
 
 func (controller *telegramTestCallController) State(string) (vowifi.State, error) {
@@ -549,11 +449,6 @@ func (controller *telegramTestCallController) RequestReconnect(string) (vowifi.S
 
 func (controller *telegramTestCallController) Calls(string) ([]vowifi.Call, error) {
 	return append([]vowifi.Call(nil), controller.calls...), nil
-}
-
-func (controller *telegramTestCallController) DialCall(_ context.Context, _ string, number string) (vowifi.Call, error) {
-	controller.dialed = number
-	return controller.dialResult, controller.dialErr
 }
 
 func (controller *telegramTestCallController) AnswerCall(_ context.Context, _ string, id string) (vowifi.Call, error) {

@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 31
+const schemaVersion = 33
 
 var ErrNotFound = errors.New("store: not found")
 

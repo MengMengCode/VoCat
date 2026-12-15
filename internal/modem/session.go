@@ -80,6 +80,7 @@ type atTransaction struct {
 	commandEcho    bool
 	remainingEcho  []string
 	awaitPrompt    bool
+	download       *fileDownload
 }
 
 // PoisonedClient reports failures that require reopening the port.
@@ -138,7 +139,7 @@ func (session *Session) Execute(ctx context.Context, command string) (Response, 
 		return Response{Command: command}, err
 	}
 	defer session.unlock()
-	return session.executeLocked(ctx, command, nil, false)
+	return session.executeLocked(ctx, command, nil, false, nil)
 }
 
 func (session *Session) ExecutePrompt(ctx context.Context, command string, payload []byte) (Response, error) {
@@ -162,7 +163,7 @@ func (session *Session) ExecutePrompt(ctx context.Context, command string, paylo
 		return Response{Command: command}, err
 	}
 	defer session.unlock()
-	return session.executeLocked(ctx, command, append([]byte(nil), payload...), true)
+	return session.executeLocked(ctx, command, append([]byte(nil), payload...), true, nil)
 }
 
 func (session *Session) commandContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -182,7 +183,7 @@ func commandContextError(err error) error {
 	return err
 }
 
-func (session *Session) executeLocked(ctx context.Context, command string, payload []byte, interactive bool) (response Response, err error) {
+func (session *Session) executeLocked(ctx context.Context, command string, payload []byte, interactive bool, download *fileDownload) (response Response, err error) {
 	response.Command = command
 	if session.Poisoned() {
 		return response, ErrSessionClosed
@@ -217,7 +218,7 @@ func (session *Session) executeLocked(ctx context.Context, command string, paylo
 	started := time.Now()
 	defer func() { response.Duration = time.Since(started) }()
 	transaction := &atTransaction{
-		command: command, responsePrefix: expectedResponsePrefix(command), awaitPrompt: interactive,
+		command: command, responsePrefix: expectedResponsePrefix(command), awaitPrompt: interactive, download: download,
 	}
 	session.pending = transaction
 	// Cancellation does not stop the modem. Preserve the caller's deadline and
@@ -394,7 +395,13 @@ func (session *Session) readNextLocked(ctx context.Context, response *Response, 
 			session.skipSpace = true
 			return session.sendPayloadLocked(ctx, response != nil, payload)
 		}
-		if line, ok := popLine(&session.readBuf); ok {
+		if session.pending != nil && session.pending.download != nil {
+			// A canceled transfer retains the binary framing until the pending
+			// transaction finishes. Its payload must never reach the URC parser.
+			if consumed, err := session.consumeDownloadLocked(response); consumed || err != nil {
+				return err
+			}
+		} else if line, ok := popLine(&session.readBuf); ok {
 			if session.pending == nil {
 				session.recoveryDeadline = time.Time{}
 			}
@@ -646,9 +653,11 @@ func isURC(line string) bool {
 		"+CEREG:",
 		"+CUSD:",
 		"+CLIP:",
+		"+CCWA:",
 		"+CRING:",
 		"CIEV:",
 		"+CIEV:",
+		"+QAUDRIND:",
 		"+QIND:",
 		"+QIURC:",
 		"+QSIMSTAT:",

@@ -30,7 +30,7 @@ const (
 	telegramConfirmationTTL    = 2 * time.Minute
 	telegramMenuTTL            = 15 * time.Minute
 	telegramInputTTL           = 10 * time.Minute
-	telegramMaxDialDuration    = 10 * time.Minute
+	telegramVoiceReceiveOnly   = "语音通话仅支持接听来电。可用 /calls 查看当前通话。"
 )
 
 var telegramTokenInURLPattern = regexp.MustCompile(`bot[0-9]{5,20}:[A-Za-z0-9_-]{20,128}`)
@@ -58,9 +58,6 @@ type telegramBot struct {
 	lastLogTime time.Time
 	lastLogText string
 
-	callMu      sync.Mutex
-	activeDials map[string]struct{}
-
 	inputMu sync.Mutex
 	inputs  map[string]telegramInputState
 }
@@ -70,7 +67,6 @@ type telegramPendingAction struct {
 	DeviceID    string
 	Argument    string
 	Text        string
-	Duration    time.Duration
 	ChatID      int64
 	AdminID     int64
 	CreatedAt   time.Time
@@ -131,10 +127,9 @@ func (s *Server) StartTelegramBot(ctx context.Context) {
 		ctx = context.Background()
 	}
 	bot := &telegramBot{
-		server:      s,
-		pending:     make(map[string]telegramPendingAction),
-		activeDials: make(map[string]struct{}),
-		inputs:      make(map[string]telegramInputState),
+		server:  s,
+		pending: make(map[string]telegramPendingAction),
+		inputs:  make(map[string]telegramInputState),
 	}
 	go bot.poll(ctx)
 	go bot.notifyInboundSMS(ctx)
@@ -194,7 +189,7 @@ func (bot *telegramBot) poll(ctx context.Context) {
 	}
 }
 
-// bootstrap discards stale Telegram updates. Replaying an old /sms, /call, or
+// bootstrap discards stale Telegram updates. Replaying an old /sms or
 // /switch command after a service restart would be unsafe even though each
 // command has its own confirmation step.
 func (bot *telegramBot) bootstrap(ctx context.Context, config telegramRuntimeConfig) (int64, error) {
@@ -255,6 +250,10 @@ func (bot *telegramBot) handleUpdate(ctx context.Context, config telegramRuntime
 		return
 	}
 	command, remainder := parseTelegramCommand(message.Text)
+	if command == "call" {
+		bot.sendText(ctx, config, message.Chat.ID, telegramVoiceReceiveOnly, bot.homeKeyboard())
+		return
+	}
 	if _, waiting := bot.input(message.Chat.ID, message.From.ID); waiting &&
 		command != "menu" && command != "start" && command != "cancel" {
 		bot.handleInputMessage(ctx, config, message)
@@ -326,26 +325,6 @@ func (bot *telegramBot) handleUpdate(ctx context.Context, config telegramRuntime
 			return
 		}
 		bot.confirmSMS(ctx, config, message.Chat.ID, message.From.ID, parts[0], parts[1], parts[2])
-	case "call":
-		parts := strings.Fields(remainder)
-		if len(parts) == 0 {
-			bot.sendDevicePicker(ctx, config, message.Chat.ID, message.From.ID, "call")
-			return
-		}
-		if len(parts) == 1 {
-			bot.beginInput(ctx, config, message.Chat.ID, message.From.ID, parts[0], "call_number", "请输入要拨打的电话号码：")
-			return
-		}
-		if len(parts) != 3 {
-			bot.sendText(ctx, config, message.Chat.ID, "用法：/call <设备ID> <号码> <持续秒数>\n拨号后将在指定时间自动挂断，不处理通话音频。", nil)
-			return
-		}
-		seconds, err := strconv.Atoi(parts[2])
-		if err != nil || seconds < 1 || time.Duration(seconds)*time.Second > telegramMaxDialDuration {
-			bot.sendText(ctx, config, message.Chat.ID, "持续时间必须是 1–600 秒。", nil)
-			return
-		}
-		bot.confirmCall(ctx, config, message.Chat.ID, message.From.ID, parts[0], parts[1], time.Duration(seconds)*time.Second)
 	case "answer":
 		if strings.TrimSpace(remainder) == "" {
 			bot.sendDevicePicker(ctx, config, message.Chat.ID, message.From.ID, "answer")
@@ -448,9 +427,13 @@ func (bot *telegramBot) handleCallback(ctx context.Context, config telegramRunti
 		return
 	}
 	if prefix, token, operation, ok := parseTelegramMenuCallback(data); ok {
+		if prefix == "dur" || (prefix == "call" && operation == "dial") {
+			bot.sendText(ctx, config, chatID, telegramVoiceReceiveOnly, bot.homeKeyboard())
+			return
+		}
 		// USSD cancellation remains retryable when the network rejects or times
 		// out the BYE. Its session token is invalidated only after success.
-		consume := prefix == "es" || prefix == "dur"
+		consume := prefix == "es"
 		var action telegramPendingAction
 		var found bool
 		if consume {
@@ -487,17 +470,6 @@ func (bot *telegramBot) handleCallback(ctx context.Context, config telegramRunti
 				return
 			}
 			bot.confirmESIMSwitch(ctx, config, chatID, adminID, action.DeviceID, action.TargetICCID)
-		case "dur":
-			if action.Kind != "menu_call_duration" {
-				bot.sendExpiredMenu(ctx, config, chatID)
-				return
-			}
-			seconds, err := strconv.Atoi(operation)
-			if err != nil || seconds < 1 || time.Duration(seconds)*time.Second > telegramMaxDialDuration {
-				bot.sendText(ctx, config, chatID, "自动挂断时间无效。", bot.homeKeyboard())
-				return
-			}
-			bot.confirmCall(ctx, config, chatID, adminID, action.DeviceID, action.Argument, time.Duration(seconds)*time.Second)
 		case "uc":
 			if action.Kind != "menu_ussd_session" {
 				bot.sendExpiredMenu(ctx, config, chatID)
@@ -530,8 +502,7 @@ func (bot *telegramBot) handleCallback(ctx context.Context, config telegramRunti
 		result, err := bot.executeESIMSwitch(ctx, action)
 		bot.finishAction(ctx, config, action, "telegram.esim.switch", result, err)
 	case "call":
-		result, err := bot.executeTimedCall(ctx, config, action)
-		bot.finishAction(ctx, config, action, "telegram.call.dial", result, err)
+		bot.sendText(ctx, config, chatID, telegramVoiceReceiveOnly, bot.homeKeyboard())
 	}
 }
 
@@ -754,7 +725,6 @@ func (bot *telegramBot) sendCallMenu(ctx context.Context, config telegramRuntime
 	}
 	bot.sendMenuText(ctx, config, chatID, "📞 "+deviceID+" · 通话\n请选择操作：",
 		telegramKeyboard(
-			[]map[string]string{telegramButton("📱 拨打电话", "call:"+token+":dial")},
 			[]map[string]string{
 				telegramButton("✅ 接听", "call:"+token+":answer"),
 				telegramButton("🔴 挂断", "call:"+token+":hangup"),
@@ -767,8 +737,6 @@ func (bot *telegramBot) sendCallMenu(ctx context.Context, config telegramRuntime
 
 func (bot *telegramBot) dispatchCallAction(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, operation string) {
 	switch operation {
-	case "dial":
-		bot.beginInput(ctx, config, chatID, adminID, deviceID, "call_number", "请输入要拨打的电话号码：")
 	case "answer", "hangup", "status":
 		bot.executeSimpleCallAction(ctx, config, chatID, adminID, deviceID, operation)
 	default:
@@ -805,7 +773,6 @@ func (bot *telegramBot) sendHelp(ctx context.Context, config telegramRuntimeConf
 		"/switch <设备ID> <ICCID> — 切换到已安装 Profile（需确认）",
 		"/wfc <设备ID> <status|on|off|reconnect> — 管理 WiFi Calling",
 		"/sms <设备ID> <号码> <内容> — 发送短信（需确认）",
-		"/call <设备ID> <号码> <秒数> — 拨号并在 1–600 秒后自动挂断（需确认）",
 		"/calls <设备ID> — 查看模块当前通话",
 		"/answer <设备ID> — 按当前通道接听来电",
 		"/hangup <设备ID> — 立即挂断",
@@ -1177,28 +1144,6 @@ func (bot *telegramBot) confirmSMS(ctx context.Context, config telegramRuntimeCo
 	bot.askConfirmation(ctx, config, action, fmt.Sprintf("确认通过设备 %s 发送短信？\n收件人：%s\n内容：%s", deviceID, phone, truncateTelegramText(text, 800)))
 }
 
-func (bot *telegramBot) confirmCall(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, number string, duration time.Duration) {
-	if !validTelegramDialNumber(number) {
-		bot.sendText(ctx, config, chatID, "拨号号码无效，只允许一个可选的前导 + 和 3–20 位数字。", nil)
-		return
-	}
-	stored, entry, _, err := bot.device(deviceID)
-	if err != nil {
-		bot.sendText(ctx, config, chatID, "无法拨号："+err.Error(), nil)
-		return
-	}
-	transport, _, err := bot.telegramCallTransport(stored, entry)
-	if err != nil {
-		bot.sendText(ctx, config, chatID, "无法拨号："+err.Error(), nil)
-		return
-	}
-	action := telegramPendingAction{
-		Kind: "call", DeviceID: deviceID, Argument: number, Duration: duration,
-		ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
-	}
-	bot.askConfirmation(ctx, config, action, fmt.Sprintf("确认通过设备 %s 拨打 %s？\n通道：%s\n持续：%d 秒，然后自动挂断。\n不会采集或处理通话音频。", deviceID, number, telegramCallTransportLabel(transport), int(duration/time.Second)))
-}
-
 func (bot *telegramBot) askConfirmation(ctx context.Context, config telegramRuntimeConfig, action telegramPendingAction, text string) {
 	token, err := bot.putPending(action)
 	if err != nil {
@@ -1285,32 +1230,8 @@ func (bot *telegramBot) handleInputMessage(ctx context.Context, config telegramR
 		bot.clearInput(message.Chat.ID, message.From.ID)
 		bot.confirmSMS(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, state.Argument, value)
 	case "call_number":
-		if !validTelegramDialNumber(value) {
-			bot.sendText(ctx, config, message.Chat.ID, "号码无效，请输入 3–20 位数字，可带前导 +。",
-				telegramKeyboard([]map[string]string{telegramButton("❌ 取消", "input:cancel")}))
-			return
-		}
 		bot.clearInput(message.Chat.ID, message.From.ID)
-		token, err := bot.putPending(telegramPendingAction{
-			Kind: "menu_call_duration", DeviceID: state.DeviceID, Argument: value,
-			ChatID: message.Chat.ID, AdminID: message.From.ID, CreatedAt: time.Now(),
-		})
-		if err != nil {
-			bot.sendText(ctx, config, message.Chat.ID, "创建拨号操作失败："+err.Error(), bot.homeKeyboard())
-			return
-		}
-		bot.sendText(ctx, config, message.Chat.ID, "请选择自动挂断时间：\n\n号码："+value,
-			telegramKeyboard(
-				[]map[string]string{
-					telegramButton("10 秒", "dur:"+token+":10"),
-					telegramButton("30 秒", "dur:"+token+":30"),
-				},
-				[]map[string]string{
-					telegramButton("60 秒", "dur:"+token+":60"),
-					telegramButton("120 秒", "dur:"+token+":120"),
-				},
-				[]map[string]string{telegramButton("❌ 取消", "input:cancel")},
-			))
+		bot.sendText(ctx, config, message.Chat.ID, telegramVoiceReceiveOnly, bot.homeKeyboard())
 	case "at":
 		bot.clearInput(message.Chat.ID, message.From.ID)
 		bot.handleATCommand(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, value)
@@ -1440,26 +1361,6 @@ func (bot *telegramBot) executeESIMSwitch(ctx context.Context, action telegramPe
 	return "Profile 切换成功，模块恢复后已校验当前 ICCID：" + action.TargetICCID, nil
 }
 
-func (bot *telegramBot) executeTimedCall(ctx context.Context, config telegramRuntimeConfig, action telegramPendingAction) (string, error) {
-	stored, entry, physicalID, err := bot.device(action.DeviceID)
-	if err != nil {
-		return "", err
-	}
-	transport, controller, err := bot.telegramCallTransport(stored, entry)
-	if err != nil {
-		return "", err
-	}
-	if !bot.beginTelegramDial(action.DeviceID) {
-		return "", errors.New("该设备已有一个由 Telegram 发起的限时拨号任务")
-	}
-	defer bot.endTelegramDial(action.DeviceID)
-
-	if transport == "vowifi" {
-		return bot.executeTimedVoWiFiCall(ctx, config, action, controller)
-	}
-	return bot.executeTimedCellularCall(ctx, config, action, physicalID)
-}
-
 func (bot *telegramBot) executeSimpleCallAction(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, action string) {
 	if deviceID == "" {
 		bot.sendText(ctx, config, chatID, fmt.Sprintf("用法：/%s <设备ID>", map[string]string{"status": "calls", "answer": "answer", "hangup": "hangup"}[action]), nil)
@@ -1509,152 +1410,9 @@ func (bot *telegramBot) telegramCallTransport(stored store.Device, entry device.
 		return "vowifi", controller, nil
 	}
 	if entry.Snapshot != nil && entry.Snapshot.FlightMode {
-		return "", nil, errors.New("设备处于飞行模式且 VoWiFi 未启用，无法通过基站拨号")
+		return "", nil, errors.New("设备处于飞行模式且 VoWiFi 未启用，无法处理蜂窝来电")
 	}
 	return "cellular", nil, nil
-}
-
-func telegramCallTransportLabel(transport string) string {
-	if transport == "vowifi" {
-		return "VoWiFi IMS"
-	}
-	return "基站直连"
-}
-
-func (bot *telegramBot) beginTelegramDial(deviceID string) bool {
-	bot.callMu.Lock()
-	defer bot.callMu.Unlock()
-	if bot.activeDials == nil {
-		bot.activeDials = make(map[string]struct{})
-	}
-	if _, exists := bot.activeDials[deviceID]; exists {
-		return false
-	}
-	bot.activeDials[deviceID] = struct{}{}
-	return true
-}
-
-func (bot *telegramBot) endTelegramDial(deviceID string) {
-	bot.callMu.Lock()
-	delete(bot.activeDials, deviceID)
-	bot.callMu.Unlock()
-}
-
-func (bot *telegramBot) executeTimedVoWiFiCall(
-	ctx context.Context,
-	config telegramRuntimeConfig,
-	action telegramPendingAction,
-	controller VoWiFiCallController,
-) (string, error) {
-	dialContext, cancelDial := context.WithTimeout(ctx, 20*time.Second)
-	call, err := controller.DialCall(dialContext, action.DeviceID, action.Argument)
-	cancelDial()
-	if err != nil {
-		return "", fmt.Errorf("VoWiFi IMS 拨号失败: %w", err)
-	}
-	hangupAt := time.Now().Add(action.Duration)
-	_ = bot.sendText(ctx, config, action.ChatID, fmt.Sprintf(
-		"📞 已通过 VoWiFi IMS 提交 %s，Call-ID：%s\n将在 %d 秒后自动挂断，并持续检查 SIP 结果。",
-		action.Argument, call.ID, int(action.Duration/time.Second),
-	), nil)
-
-	timer := time.NewTimer(time.Until(hangupAt))
-	defer timer.Stop()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	seenNetwork := false
-	lastState := call.State
-	for {
-		select {
-		case <-ctx.Done():
-			bot.bestEffortVoWiFiHangup(controller, action.DeviceID, call.ID)
-			return "", ctx.Err()
-		case <-timer.C:
-			current, found, listErr := telegramFindVoWiFiCall(controller, action.DeviceID, call.ID)
-			if listErr != nil {
-				bot.bestEffortVoWiFiHangup(controller, action.DeviceID, call.ID)
-				return "", fmt.Errorf("读取 IMS 通话状态失败: %w", listErr)
-			}
-			if found && current.State == "failed" {
-				return telegramVoWiFiCallOutcome(action.Argument, current)
-			}
-			if found {
-				lastState = current.State
-				if current.State == "ringing" || current.State == "active" {
-					seenNetwork = true
-				}
-			}
-			if found && current.State != "ended" {
-				hangContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				err = controller.HangupCall(hangContext, action.DeviceID, call.ID)
-				cancel()
-				if err != nil {
-					return "", fmt.Errorf("VoWiFi 拨号已执行，但自动挂断失败: %w", err)
-				}
-			}
-			if seenNetwork {
-				return fmt.Sprintf("VoWiFi 拨号完成：%s；已确认 %s，%d 秒后自动挂断。", action.Argument, telegramIMSStateLabel(lastState), int(action.Duration/time.Second)), nil
-			}
-			return fmt.Sprintf("VoWiFi INVITE 已发送并在 %d 秒后取消；运营商未返回振铃或接通确认。", int(action.Duration/time.Second)), nil
-		case <-ticker.C:
-			current, found, listErr := telegramFindVoWiFiCall(controller, action.DeviceID, call.ID)
-			if listErr != nil {
-				bot.bestEffortVoWiFiHangup(controller, action.DeviceID, call.ID)
-				return "", fmt.Errorf("读取 IMS 通话状态失败: %w", listErr)
-			}
-			if !found {
-				bot.bestEffortVoWiFiHangup(controller, action.DeviceID, call.ID)
-				return "", errors.New("IMS 通话记录在拨号过程中消失")
-			}
-			lastState = current.State
-			switch current.State {
-			case "ringing", "active":
-				seenNetwork = true
-			case "failed":
-				return telegramVoWiFiCallOutcome(action.Argument, current)
-			case "ended":
-				if seenNetwork {
-					return fmt.Sprintf("VoWiFi 通话 %s 已由网络或对端提前结束（最后状态：%s）。", action.Argument, telegramIMSStateLabel(lastState)), nil
-				}
-				return fmt.Sprintf("📴 VoWiFi 呼叫 %s 在振铃前结束%s。", action.Argument, telegramSIPDiagnostic(current)), nil
-			}
-		}
-	}
-}
-
-func telegramFindVoWiFiCall(controller VoWiFiCallController, deviceID, callID string) (vowifi.Call, bool, error) {
-	calls, err := controller.Calls(deviceID)
-	if err != nil {
-		return vowifi.Call{}, false, err
-	}
-	for _, call := range calls {
-		if call.ID == callID {
-			return call, true, nil
-		}
-	}
-	return vowifi.Call{}, false, nil
-}
-
-func telegramVoWiFiCallFailure(call vowifi.Call) error {
-	return fmt.Errorf("VoWiFi 呼叫被拒绝或失败%s", telegramSIPDiagnostic(call))
-}
-
-func telegramVoWiFiCallOutcome(number string, call vowifi.Call) (string, error) {
-	diagnostic := telegramSIPDiagnostic(call)
-	switch call.SIPCode {
-	case 408:
-		return fmt.Sprintf("📵 VoWiFi 呼叫 %s 等待响应超时%s，未接通。", number, diagnostic), nil
-	case 480:
-		return fmt.Sprintf("📵 VoWiFi 呼叫 %s 暂时无人接听或对端不可用%s。", number, diagnostic), nil
-	case 486, 600:
-		return fmt.Sprintf("📵 VoWiFi 呼叫 %s 对方忙线%s。", number, diagnostic), nil
-	case 487:
-		return fmt.Sprintf("📴 VoWiFi 呼叫 %s 已在接通前取消或终止%s；这不是 IMS 注册失败。", number, diagnostic), nil
-	case 603:
-		return fmt.Sprintf("📵 VoWiFi 呼叫 %s 被对端拒接%s。", number, diagnostic), nil
-	default:
-		return "", telegramVoWiFiCallFailure(call)
-	}
 }
 
 func telegramSIPDiagnostic(call vowifi.Call) string {
@@ -1674,7 +1432,7 @@ func telegramSIPDiagnostic(call vowifi.Call) string {
 func telegramIMSStateLabel(state string) string {
 	switch state {
 	case "dialing":
-		return "正在拨号"
+		return "正在建立通话"
 	case "ringing":
 		return "对端振铃"
 	case "active":
@@ -1685,110 +1443,6 @@ func telegramIMSStateLabel(state string) string {
 		return "失败"
 	default:
 		return firstNonEmpty(state, "未知状态")
-	}
-}
-
-func (bot *telegramBot) bestEffortVoWiFiHangup(controller VoWiFiCallController, deviceID, callID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = controller.HangupCall(ctx, deviceID, callID)
-}
-
-func (bot *telegramBot) executeTimedCellularCall(
-	ctx context.Context,
-	config telegramRuntimeConfig,
-	action telegramPendingAction,
-	physicalID string,
-) (string, error) {
-	dialContext, cancelDial := context.WithTimeout(ctx, 20*time.Second)
-	defer cancelDial()
-	// A timed call is confirmed through the call list, so a firmware without
-	// AT+CLCC cannot run one. The check happens before the dial command so
-	// the modem state is left untouched.
-	if !bot.server.supportsCLCC(dialContext, physicalID) {
-		return "", errors.New("该模块固件不支持 AT+CLCC 查询")
-	}
-	if err := dialContext.Err(); err != nil {
-		return "", err
-	}
-	response, err := bot.server.devices.ExecuteAT(dialContext, physicalID, "ATD"+action.Argument+";")
-	cancelDial()
-	if err != nil {
-		return "", fmt.Errorf("基站拨号失败: %w", err)
-	}
-	if !response.OK() {
-		return "", fmt.Errorf("基站未接受拨号: %s", formatTelegramAT(response))
-	}
-	hangupAt := time.Now().Add(action.Duration)
-	callContext, cancelCall := context.WithDeadline(ctx, hangupAt)
-	defer cancelCall()
-	_ = bot.sendText(callContext, config, action.ChatID, fmt.Sprintf(
-		"📞 已通过基站提交 %s，将在 %d 秒后自动挂断，并持续检查 CLCC 状态。",
-		action.Argument, int(action.Duration/time.Second),
-	), nil)
-
-	timer := time.NewTimer(time.Until(hangupAt))
-	defer timer.Stop()
-	ticker := time.NewTicker(750 * time.Millisecond)
-	defer ticker.Stop()
-	startedAt := time.Now()
-	seenCall := false
-	confirmed := false
-	lastState := -1
-	finish := func() (string, error) {
-		if err := bot.hangupCellularCall(physicalID); err != nil {
-			return "", fmt.Errorf("基站拨号已执行，但自动挂断失败: %w", err)
-		}
-		if !seenCall {
-			return fmt.Sprintf("基站已接受拨号并在 %d 秒后自动挂断；持续时间过短，未取得 CLCC 状态。", int(action.Duration/time.Second)), nil
-		}
-		return fmt.Sprintf("基站拨号完成：%s；模块确认%s，%d 秒后自动挂断。", action.Argument, telegramCLCCStateLabel(lastState), int(action.Duration/time.Second)), nil
-	}
-	for {
-		if !time.Now().Before(hangupAt) && ctx.Err() == nil {
-			return finish()
-		}
-		calls, queryErr := bot.telegramCellularCalls(callContext, physicalID)
-		if queryErr != nil {
-			// A status query must release the control channel by the requested
-			// hangup time. Its deadline means normal completion, not call failure.
-			if !time.Now().Before(hangupAt) && ctx.Err() == nil {
-				return finish()
-			}
-			if final, ok := telegramCallFinalError(queryErr); ok {
-				if confirmed && final == "NO CARRIER" {
-					return fmt.Sprintf("基站通话 %s 已由网络或对端提前结束。", action.Argument), nil
-				}
-				return "", fmt.Errorf("基站呼叫失败: %s", telegramCallFinalLabel(final))
-			}
-			bot.bestEffortCellularHangup(physicalID)
-			return "", fmt.Errorf("查询基站通话状态失败: %w", queryErr)
-		}
-		current, found := telegramFindOutgoingCellularCall(calls, action.Argument)
-		if found {
-			seenCall = true
-			lastState = telegramCellularCallInt(current, "state")
-			if lastState == 0 || lastState == 1 || lastState == 3 {
-				confirmed = true
-			}
-		} else if seenCall {
-			if confirmed {
-				return fmt.Sprintf("基站通话 %s 已由网络或对端提前结束（最后状态：%s）。", action.Argument, telegramCLCCStateLabel(lastState)), nil
-			}
-			return "", fmt.Errorf("基站呼叫在振铃前结束（最后状态：%s）", telegramCLCCStateLabel(lastState))
-		} else if time.Since(startedAt) >= 5*time.Second {
-			bot.bestEffortCellularHangup(physicalID)
-			return "", errors.New("模块接受了 ATD，但 5 秒内没有建立任何 CLCC 呼叫记录")
-		}
-
-		select {
-		case <-ctx.Done():
-			bot.bestEffortCellularHangup(physicalID)
-			return "", ctx.Err()
-		case <-timer.C:
-			return finish()
-		case <-ticker.C:
-		}
 	}
 }
 
@@ -1808,24 +1462,6 @@ func (bot *telegramBot) telegramCellularCalls(ctx context.Context, physicalID st
 	return parseCLCC(response), nil
 }
 
-func telegramFindOutgoingCellularCall(calls []map[string]any, number string) (map[string]any, bool) {
-	cleanNumber := strings.TrimPrefix(strings.TrimSpace(number), "+")
-	var fallback map[string]any
-	for _, call := range calls {
-		if telegramCellularCallInt(call, "direction") != 0 {
-			continue
-		}
-		if fallback == nil {
-			fallback = call
-		}
-		candidate := strings.TrimPrefix(strings.TrimSpace(fmt.Sprint(call["number"])), "+")
-		if candidate == "<nil>" || candidate == "" || candidate == cleanNumber {
-			return call, true
-		}
-	}
-	return fallback, fallback != nil
-}
-
 func telegramCellularCallInt(call map[string]any, key string) int {
 	value, _ := call[key].(int)
 	return value
@@ -1838,7 +1474,7 @@ func telegramCLCCStateLabel(state int) string {
 	case 1:
 		return "保持中"
 	case 2:
-		return "正在拨号"
+		return "正在建立通话"
 	case 3:
 		return "对端振铃"
 	case 4:
@@ -1862,39 +1498,6 @@ func telegramCallFinalError(err error) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func telegramCallFinalLabel(final string) string {
-	switch final {
-	case "BUSY":
-		return "对方忙线（BUSY）"
-	case "NO ANSWER":
-		return "无人接听（NO ANSWER）"
-	case "NO CARRIER":
-		return "网络或对端已结束呼叫（NO CARRIER）"
-	default:
-		return final
-	}
-}
-
-func (bot *telegramBot) hangupCellularCall(physicalID string) error {
-	hangContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	response, err := bot.server.devices.ExecuteAT(hangContext, physicalID, "ATH")
-	if err != nil {
-		if final, ok := telegramCallFinalError(err); ok && final == "NO CARRIER" {
-			return nil
-		}
-		return err
-	}
-	if !response.OK() {
-		return fmt.Errorf("模块未确认 ATH: %s", formatTelegramAT(response))
-	}
-	return nil
-}
-
-func (bot *telegramBot) bestEffortCellularHangup(physicalID string) {
-	_ = bot.hangupCellularCall(physicalID)
 }
 
 func (bot *telegramBot) executeSimpleVoWiFiCallAction(ctx context.Context, deviceID, action string, controller VoWiFiCallController) (string, error) {
@@ -1965,76 +1568,23 @@ func (bot *telegramBot) executeSimpleCellularCallAction(ctx context.Context, phy
 			return "", err
 		}
 		return formatTelegramCellularCalls(calls), nil
-	case "answer":
+	case "answer", "hangup":
 		operationContext, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		// The answer is confirmed through the call list, so a firmware
-		// without AT+CLCC cannot confirm it. The check happens before the
-		// answer command so the modem state is left untouched.
-		if !bot.server.supportsCLCC(operationContext, physicalID) {
-			return "", errors.New("该模块固件不支持 AT+CLCC 查询")
-		}
-		if err := operationContext.Err(); err != nil {
+		answer := action == "answer"
+		err := bot.server.applyManualCellularCallAction(operationContext, physicalID, 0, answer)
+		switch {
+		case errors.Is(err, device.ErrCellularCallControlUnavailable):
+			return "", errors.New("该模块固件不支持 AT+CLCC，无法确认要操作的来电")
+		case errors.Is(err, device.ErrCellularCallNotMatched):
+			return "", errors.New("当前没有唯一匹配的蜂窝来电，请先查询通话状态")
+		case err != nil:
 			return "", err
+		case answer:
+			return "📞 基站来电已接通。", nil
+		default:
+			return "已确认蜂窝来电结束。", nil
 		}
-		response, err := bot.server.devices.ExecuteAT(operationContext, physicalID, "ATA")
-		cancel()
-		if err != nil {
-			return "", err
-		}
-		if !response.OK() {
-			return "", fmt.Errorf("模块未确认 ATA: %s", formatTelegramAT(response))
-		}
-		deadline := time.Now().Add(8 * time.Second)
-		confirmContext, cancelConfirm := context.WithDeadline(ctx, deadline)
-		defer cancelConfirm()
-		for time.Now().Before(deadline) {
-			calls, queryErr := bot.telegramCellularCalls(confirmContext, physicalID)
-			if queryErr != nil {
-				return "", queryErr
-			}
-			for _, call := range calls {
-				if telegramCellularCallInt(call, "direction") == 1 && telegramCellularCallInt(call, "state") == 0 {
-					return "📞 基站来电已接通。", nil
-				}
-			}
-			if !waitTelegram(confirmContext, 500*time.Millisecond) {
-				return "", confirmContext.Err()
-			}
-		}
-		return "", errors.New("模块接受了 ATA，但 8 秒内未确认来电已接通")
-	case "hangup":
-		if err := bot.hangupCellularCall(physicalID); err != nil {
-			return "", err
-		}
-		// The hangup itself went through over the air. A firmware without a
-		// call list cannot confirm it, so the confirmation step is skipped
-		// instead of failing the operation that already succeeded.
-		deadline := time.Now().Add(4 * time.Second)
-		confirmContext, cancelConfirm := context.WithDeadline(ctx, deadline)
-		defer cancelConfirm()
-		if !bot.server.supportsCLCC(confirmContext, physicalID) {
-			return "已通过基站发送 ATH；该模块不支持 CLCC 确认。", nil
-		}
-		if err := confirmContext.Err(); err != nil {
-			return "", err
-		}
-		for time.Now().Before(deadline) {
-			calls, queryErr := bot.telegramCellularCalls(confirmContext, physicalID)
-			if queryErr != nil {
-				if final, ok := telegramCallFinalError(queryErr); ok && final == "NO CARRIER" {
-					return "已通过基站发送 ATH，并确认通话结束。", nil
-				}
-				return "", queryErr
-			}
-			if len(calls) == 0 {
-				return "已通过基站发送 ATH，并确认没有活动通话。", nil
-			}
-			if !waitTelegram(confirmContext, 400*time.Millisecond) {
-				return "", confirmContext.Err()
-			}
-		}
-		return "", errors.New("模块接受了 ATH，但 4 秒后仍报告活动通话")
 	default:
 		return "", errors.New("未知通话操作")
 	}
@@ -2617,22 +2167,6 @@ func splitTelegramArguments(value string, count int) []string {
 	}
 	result := append([]string(nil), fields[:count-1]...)
 	return append(result, strings.Join(fields[count-1:], " "))
-}
-
-func validTelegramDialNumber(number string) bool {
-	number = strings.TrimSpace(number)
-	if strings.HasPrefix(number, "+") {
-		number = number[1:]
-	}
-	if len(number) < 3 || len(number) > 20 {
-		return false
-	}
-	for _, character := range number {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func formatTelegramAT(response modem.Response) string {

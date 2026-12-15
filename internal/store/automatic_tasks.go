@@ -87,6 +87,16 @@ func (s *Store) ListAutomaticTasks(ctx context.Context) ([]AutomaticTask, error)
 	return result, rows.Err()
 }
 
+// DisableOutboundAutomaticTasks retires old dial schedules while retaining
+// their original configuration and run history.
+func (s *Store) DisableOutboundAutomaticTasks(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE automatic_tasks SET enabled = 0, updated_at = ?
+		WHERE task_type = 'call' AND enabled = 1
+	`, time.Now().Unix())
+	return err
+}
+
 func (s *Store) DeleteAutomaticTask(ctx context.Context, id int64) error {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM automatic_tasks WHERE id = ?`, id)
 	if err != nil {
@@ -122,7 +132,7 @@ func (s *Store) claimDueAutomaticTasks(ctx context.Context, now time.Time, limit
 		availability = " AND task_type <> 'public_ip'"
 	}
 	rows, err := tx.QueryContext(ctx, automaticTaskSelect+`
-		WHERE enabled = 1 AND next_run_at <= ?`+availability+` ORDER BY next_run_at, id LIMIT ?`, now.Unix(), limit)
+		WHERE enabled = 1 AND task_type <> 'call' AND next_run_at <= ?`+availability+` ORDER BY next_run_at, id LIMIT ?`, now.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}

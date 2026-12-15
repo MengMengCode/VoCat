@@ -27,6 +27,7 @@ func TestValidateATCommandBlocksTrafficMessagingAndDialActions(t *testing.T) {
 		"ATD12345;",
 		"ATA",
 		"ATH",
+		"AT+CHUP",
 		"AT+CSQ; +CGACT = 1,1",
 		"AT+CSQ;+CMSS=7",
 		"AT+CSQ;D12345;",
@@ -44,11 +45,32 @@ func TestValidateATCommandForceBypassesGuard(t *testing.T) {
 		"AT+CFUN=1",
 		"AT+CGACT=1,1",
 		"AT+CUSD=1,\"*100#\"",
-		"ATD12345;",
+		"ATD*99#",
+		"ATD*99***1#",
 	} {
 		if err := validateATCommand(command, true); err != nil {
 			t.Errorf("validateATCommand(%q, true): %v", command, err)
 		}
+	}
+}
+
+func TestForcedATCannotDialVoice(t *testing.T) {
+	for _, command := range []string{"ATD12345;", "ATDL", "AT+CSQ;D12345;", "AT+CDV=12345", "AT+CECALL=0"} {
+		if err := validateATCommand(command, true); !errors.Is(err, modem.ErrOutboundVoiceDisabled) {
+			t.Errorf("validateATCommand(%q, true) = %v", command, err)
+		}
+	}
+	controller := fakeDeviceController{atHandler: func(command string) (modem.Response, error) {
+		t.Fatalf("blocked command %q reached the modem", command)
+		return modem.Response{}, nil
+	}}
+	server := &Server{devices: controller, maxRequestBodyBytes: 1024}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/devices/dev1/actions/at",
+		strings.NewReader(`{"cmd":"ATD12345;","force":true}`))
+	server.handleAT(recorder, request, "dev1")
+	if recorder.Code != http.StatusForbidden || !strings.Contains(recorder.Body.String(), "outbound_voice_disabled") {
+		t.Fatalf("AT dial HTTP %d: %s", recorder.Code, recorder.Body)
 	}
 }
 
@@ -77,6 +99,8 @@ func TestValidateATCommandAllowsReadOnlyStatusQueries(t *testing.T) {
 		"AT+CFUN?",
 		"AT+CIMI",
 		"AT+CCID",
+		"AT+CECALL?",
+		"AT+CECALL=?",
 	} {
 		if err := validateATCommand(command, false); err != nil {
 			t.Errorf("validateATCommand(%q): %v", command, err)

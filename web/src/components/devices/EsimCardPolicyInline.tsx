@@ -3,6 +3,7 @@ import { Button, Spinner } from "../ui";
 import { PolicySwitchCard } from "./PolicySwitchCard";
 import { CardPolicyAPN } from "./CardPolicyAPN";
 import { CardPolicyMBN } from "./CardPolicyMBN";
+import { CardIncomingCallPolicy } from "./CardIncomingCallPolicy";
 import { useCardPolicyToggles } from "./useCardPolicyToggles";
 import { getCardPolicy, putCardPolicy, enableVoWiFi, disableVoWiFi, setFlightMode } from "./deviceActions";
 import type { CardPolicy } from "../../types";
@@ -89,6 +90,7 @@ export function EsimCardPolicyInline({ deviceId, iccid, isActiveCard, deviceOnli
               onToggle={toggles.onAirplaneToggle}
             />
           </div>
+          <CardIncomingCallPolicy key={iccid} iccid={iccid} />
           <CardPolicyMBN
             iccid={iccid}
             policy={policy}

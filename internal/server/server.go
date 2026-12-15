@@ -119,6 +119,12 @@ type Server struct {
 	cellularDataEventOnce     sync.Once
 	cellularDataLifecycleOnce sync.Once
 	cellularData              *cellularDataRuntime
+	cellularAudio             cellularAudioInputs
+	voiceUploadsMu            sync.Mutex
+	voiceUploads              map[int64]context.CancelFunc
+	cellularIncoming          map[cellularIncomingKey]observedCellularIncomingCall
+	cellularSignals           map[string]*pendingCellularSignal
+	cellularDualPoll          map[string]time.Time
 }
 
 // New validates server dependencies, initializes services and middleware, and registers application routes.
@@ -242,7 +248,6 @@ type VoWiFiUnregisterController interface {
 
 type VoWiFiCallController interface {
 	Calls(string) ([]vowifi.Call, error)
-	DialCall(context.Context, string, string) (vowifi.Call, error)
 	AnswerCall(context.Context, string, string) (vowifi.Call, error)
 	HangupCall(context.Context, string, string) error
 }
@@ -711,11 +716,22 @@ func (s *Server) logUserOperation(next http.Handler) http.Handler {
 		s.logger.Log(r.Context(), level, message,
 			"category", operationPathCategory(r.URL.Path),
 			"event", "user.operation",
-			"operation", strings.TrimPrefix(r.URL.Path, "/api/"),
+			"operation", operationLogPath(r.URL.Path),
 			"outcome", outcome,
 			"status", status,
 		)
 	})
+}
+
+func operationLogPath(path string) string {
+	operation := strings.TrimPrefix(path, "/api/")
+	// Card routes include the SIM identifier even when the request fails.
+	parts := splitAPIPath(strings.Trim(operation, "/"))
+	if len(parts) >= 3 && parts[0] == "cards" {
+		parts[1] = "{iccid}"
+		return strings.Join(parts, "/")
+	}
+	return operation
 }
 
 func operationPathCategory(path string) string {

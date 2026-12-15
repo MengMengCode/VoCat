@@ -47,6 +47,55 @@ func TestAutomaticTasksAreClaimedInDeviceQueueOrderAndAdvanceSchedule(t *testing
 	}
 }
 
+func TestRetiringOutboundTasksPreservesHistoryAndOtherSchedules(t *testing.T) {
+	ctx := context.Background()
+	database := openTestStore(t, filepath.Join(t.TempDir(), "automatic-receive-only.db"))
+	mustSaveDevice(t, database, "ec20", "EC20")
+	now := time.Now().UTC()
+	var call AutomaticTask
+	for _, taskType := range []string{"call", "sms", "cellular_attach"} {
+		task, err := database.SaveAutomaticTask(ctx, AutomaticTask{
+			Name: taskType, Enabled: true, DeviceID: "ec20", ProfileICCID: "one",
+			TaskType: taskType, Environment: "cellular", IntervalDays: 1, Timezone: "UTC", NextRunAt: now,
+			StartDate: "2026-12-15", RunTime: "12:00", Payload: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if taskType == "call" {
+			call = task
+		}
+	}
+	queued, err := database.QueueAutomaticTaskNow(ctx, call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, claim := range []func(context.Context, time.Time, int) ([]AutomaticTaskRun, error){
+		database.ClaimDueAutomaticTasks, database.ClaimDueAvailableAutomaticTasks,
+	} {
+		runs, err := claim(ctx, now, 1)
+		if err != nil || len(runs) != 1 || runs[0].TaskID == call.ID {
+			t.Fatalf("scheduled run = %+v, %v", runs, err)
+		}
+	}
+	if err := database.DisableOutboundAutomaticTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := database.ListAutomaticTasks(ctx)
+	if err != nil || len(tasks) != 3 {
+		t.Fatalf("tasks = %+v, %v", tasks, err)
+	}
+	for _, task := range tasks {
+		if task.Enabled != (task.TaskType != "call") {
+			t.Fatalf("unexpected enabled state for %s: %t", task.TaskType, task.Enabled)
+		}
+	}
+	runs, err := database.ListAutomaticTaskRuns(ctx, 10)
+	if err != nil || len(runs) != 3 || runs[2].ID != queued.ID {
+		t.Fatalf("legacy run history = %+v, %v", runs, err)
+	}
+}
+
 func TestDeletingAutomaticTaskRemovesRunHistory(t *testing.T) {
 	ctx := context.Background()
 	database := openTestStore(t, filepath.Join(t.TempDir(), "automatic-task-delete.db"))

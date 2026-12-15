@@ -48,6 +48,7 @@ const (
 var (
 	ErrAlreadyEnabled            = errors.New("vowifi: already enabled")
 	ErrNotRunning                = errors.New("vowifi: not running")
+	ErrOutboundVoiceDisabled     = errors.New("vowifi: outbound voice calls are disabled")
 	ErrRetryRequiresFailure      = errors.New("vowifi: retry requires failed state")
 	ErrInvalidIdentity           = errors.New("vowifi: invalid SIM identity")
 	ErrTunnelNotEstablished      = errors.New("vowifi: tunnel is not established")

@@ -9,6 +9,21 @@ import (
 	"vocat/internal/store"
 )
 
+// Run exactly one sweep synchronously in tests. The production loop instead
+// consumes results as they arrive alongside signals and periodic ticks.
+func (s *Server) pollCellularCalls(ctx context.Context) {
+	m := newCellularMonitor(s)
+	m.scan(ctx, nil)
+	for len(m.active) > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case result := <-m.results:
+			m.receive(ctx, result)
+		}
+	}
+}
+
 func TestCellularCallMonitorSkipsNative410ButPollsSerialModems(t *testing.T) {
 	for _, kind := range []string{store.DeviceTypeWiFi410, store.DeviceTypePCIeEC20EC25} {
 		t.Run(kind, func(t *testing.T) {

@@ -440,6 +440,9 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		return err
 	}
 	defer database.Close()
+	if err := database.FailInterruptedIncomingRecordings(startupContext); err != nil {
+		return fmt.Errorf("finalize interrupted call recordings: %w", err)
+	}
 	developerEnabled := isDeveloperEnabled(startupContext, database)
 	pluginRoot := filepath.Join(filepath.Dir(cfg.DatabasePath), "plugins")
 	legacyExportProxyConfig := filepath.Join(pluginRoot, exportproxy.ReservedID, "data", "configs.json")
@@ -674,6 +677,8 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	handler.StartTelegramBot(pollContext)
 	handler.StartSMSNotificationDispatchers(pollContext)
 	go handler.StartCellularCallMonitor(pollContext)
+	go handler.StartVoiceRetention(pollContext)
+	go handler.StartVoiceTranscription(pollContext)
 	handler.StartAutomaticTasks(pollContext)
 
 	serverConfig := func(handler http.Handler) *http.Server {
@@ -1257,6 +1262,7 @@ func newVoWiFiOrchestrator(
 		Transport:             "tcp",
 		AutoTransportFallback: true,
 		OnIncomingCall:        onIncomingCall,
+		IncomingCallPolicy:    server.IncomingIMSCallPolicy(database, vowifiLogger),
 		OnSMS: func(ctx context.Context, message ims.ReceivedSMS) error {
 			localPhone, _ := database.PhoneNumberForICCID(ctx, message.ICCID)
 			modemIMEI := firstNonEmpty(message.ModemIMEI, deviceConfig.ModemIMEI)

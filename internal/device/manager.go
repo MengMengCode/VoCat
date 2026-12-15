@@ -55,6 +55,7 @@ type Manager struct {
 	deviceEventsMu          sync.Mutex
 	deviceEventSubscribers  map[chan DeviceLifecycleEvent]struct{}
 	smsArrivals             chan struct{}
+	cellularCallSignals     chan CellularCallSignal
 
 	qmiRadioOpener                qmiRadioSessionOpener
 	remoteprocObserver            func(string) (remoteproc.Observation, error)
@@ -132,6 +133,8 @@ type ussdSession struct {
 type managedDevice struct {
 	profileSwitchMu      sync.RWMutex // excludes ordinary snapshot/auto hot-swap work during a profile transaction
 	opMu                 sync.Mutex
+	voiceRecordingMu     sync.Mutex
+	useQMIVoice          bool // guarded by opMu, shared by observation and call control
 	dataMu               sync.Mutex
 	dataSession          qmiDataSession
 	dataSessionHandle    uint32
@@ -206,6 +209,7 @@ func NewManager(options Options) (*Manager, error) {
 		networkEventSubscribers:       make(map[chan string]struct{}),
 		deviceEventSubscribers:        make(map[chan DeviceLifecycleEvent]struct{}),
 		smsArrivals:                   smsArrivals,
+		cellularCallSignals:           make(chan CellularCallSignal, 64),
 
 		devices:        make(map[string]*managedDevice),
 		ussdSessions:   make(map[string]ussdSession),
@@ -681,7 +685,7 @@ func (manager *Manager) clientLocked(
 	if !candidate.HasATPort() {
 		return nil, ErrNoATPort
 	}
-	client, err := manager.opener.Open(ctx, candidate.ATPort)
+	client, err := manager.openObservedAT(ctx, candidate)
 	if err != nil {
 		return nil, err
 	}
@@ -972,6 +976,12 @@ func (manager *Manager) ExecuteAT(
 	id string,
 	command string,
 ) (modem.Response, error) {
+	if modem.IsOutboundVoiceDialCommand(command) {
+		return modem.Response{}, modem.ErrOutboundVoiceDisabled
+	}
+	if modem.IsReservedRecordingCommand(command) {
+		return modem.Response{}, modem.ErrRecordingCommandReserved
+	}
 	state, err := manager.lookup(id)
 	if err != nil {
 		return modem.Response{}, err
@@ -1043,6 +1053,12 @@ func (manager *Manager) ExecuteSensitiveAT(
 	id string,
 	command string,
 ) (modem.Response, error) {
+	if modem.IsOutboundVoiceDialCommand(command) {
+		return modem.Response{}, modem.ErrOutboundVoiceDisabled
+	}
+	if modem.IsReservedRecordingCommand(command) {
+		return modem.Response{}, modem.ErrRecordingCommandReserved
+	}
 	state, err := manager.lookup(id)
 	if err != nil {
 		return modem.Response{}, err

@@ -44,6 +44,28 @@ func TestParseSIPResponseRejectsIncompleteBody(t *testing.T) {
 	}
 }
 
+func TestParseSIPResponseCompactRegistrationHeaders(t *testing.T) {
+	response, err := parseSIPResponse([]byte("SIP/2.0 200 OK\r\n" +
+		"CSeq: 2 REGISTER\r\n" +
+		"M: <sip:device@example.test;transport=tcp>;+g.3gpp.smsip\r\n" +
+		"Contact: <sip:other@example.test>\r\n" +
+		"k: path, gruu\r\ne: identity\r\ns: registration\r\nl: 0\r\n\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"Contact":          {"<sip:device@example.test;transport=tcp>;+g.3gpp.smsip", "<sip:other@example.test>"},
+		"Supported":        {"path, gruu"},
+		"Content-Encoding": {"identity"},
+		"Subject":          {"registration"},
+	}
+	for name, values := range want {
+		if got := response.values(name); !reflect.DeepEqual(got, values) {
+			t.Errorf("%s = %q, want %q", name, got, values)
+		}
+	}
+}
+
 func TestParseSIPMessageRequestWithBinaryBody(t *testing.T) {
 	body := []byte{0x01, 0x2a, 0x00, 0x00}
 	packet := append([]byte(

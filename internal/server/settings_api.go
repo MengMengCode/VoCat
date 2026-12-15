@@ -129,6 +129,10 @@ func (s *Server) routeSettingsAPI(
 		s.handleCardPolicy(w, r, segments[1])
 		return true
 	}
+	if len(segments) == 3 && segments[0] == "cards" && segments[2] == "incoming-call-policy" {
+		s.handleIncomingCallPolicy(w, r, segments[1])
+		return true
+	}
 	if len(segments) == 3 && segments[0] == "cards" && segments[2] == "apns" {
 		s.handleCardAPNProfiles(w, r, segments[1], "")
 		return true

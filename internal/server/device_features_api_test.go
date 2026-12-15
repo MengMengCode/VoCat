@@ -41,7 +41,7 @@ func TestNative410UnsupportedOperations(t *testing.T) {
 		{path: []string{"esim", "profiles"}},
 		{path: []string{"vowifi"}},
 		{path: []string{"vowifi", "actions", "reconnect"}},
-		{path: []string{"calls"}, unsupported: true},
+		{path: []string{"calls"}},
 		{path: []string{"actions", "reboot"}, unsupported: true},
 		{path: []string{"actions", "refresh"}},
 		{path: []string{"actions", "at"}},

@@ -1,11 +1,16 @@
 package server
 
 import (
+	"context"
+	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"vocat/internal/device"
 	"vocat/internal/modem"
+	"vocat/internal/store"
 )
 
 func TestIncomingCallNotificationTextFormatting(t *testing.T) {
@@ -111,6 +116,84 @@ func TestIncomingVoiceCLCCIgnoresDataSessions(t *testing.T) {
 	if isIncomingVoiceCLCC(dataCalls[0]) {
 		t.Fatal("active packet-data CLCC record was treated as an incoming voice call")
 	}
+}
+
+type blockingCallNotificationLog struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (log blockingCallNotificationLog) Enabled(context.Context, slog.Level) bool { return true }
+
+func (log blockingCallNotificationLog) Handle(_ context.Context, record slog.Record) error {
+	if record.Message == "incoming call detected" {
+		log.started <- struct{}{}
+		<-log.release
+	}
+	return nil
+}
+
+func (log blockingCallNotificationLog) WithAttrs([]slog.Attr) slog.Handler { return log }
+
+func (log blockingCallNotificationLog) WithGroup(string) slog.Handler { return log }
+
+func TestCellularCallMonitorNotifiesFirstRingWithoutWaitingForDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		database, err := store.Open(ctx, ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+		const deviceID = "notification-call-monitor"
+		if err := database.UpsertDevice(ctx, store.Device{ID: deviceID, Name: "Monitor test", DeviceType: store.DeviceTypePCIeEC20EC25}); err != nil {
+			t.Fatal(err)
+		}
+		active := `+CLCC: 1,1,0,0,0,"+15555550123",145`
+		ringing := `+CLCC: 1,1,4,0,0,"+15555550123",145`
+		line := active
+		controller := fakeDeviceController{
+			entry: device.Device{ID: deviceID, Discovered: true},
+			atHandler: func(command string) (modem.Response, error) {
+				if command != "AT+CLCC" {
+					t.Fatalf("unexpected command: %s", command)
+				}
+				return modem.Response{Lines: []string{line}, Final: "OK"}, nil
+			},
+		}
+		log := blockingCallNotificationLog{started: make(chan struct{}, 4), release: make(chan struct{})}
+		defer close(log.release)
+		s := &Server{store: database, devices: controller, logger: slog.New(log)}
+		defer s.stopUnobservedCellularCalls(nil)
+
+		s.pollCellularCalls(ctx)
+		synctest.Wait()
+		if len(log.started) != 0 {
+			t.Fatal("active call generated a new incoming call notification")
+		}
+
+		line = ringing
+		s.pollCellularCalls(ctx)
+		synctest.Wait()
+		if len(log.started) != 1 || len(s.cellularIncoming) != 1 {
+			t.Fatalf("first ring: notifications=%d observed=%d", len(log.started), len(s.cellularIncoming))
+		}
+		time.Sleep(callDeduplicationWindow + time.Second)
+		s.pollCellularCalls(ctx)
+		line = active
+		s.pollCellularCalls(ctx)
+		synctest.Wait()
+		if len(log.started) != 1 || len(s.cellularIncoming) != 1 {
+			t.Fatalf("ongoing call: notifications=%d observed=%d", len(log.started), len(s.cellularIncoming))
+		}
+
+		line = `+CLCC: 1,1,0,0,0,"+15555550124",145`
+		s.pollCellularCalls(ctx)
+		synctest.Wait()
+		if len(log.started) != 1 || len(s.cellularIncoming) != 0 {
+			t.Fatalf("reused index: notifications=%d observed=%d", len(log.started), len(s.cellularIncoming))
+		}
+	})
 }
 
 func TestRenderCallWebhookTemplate(t *testing.T) {

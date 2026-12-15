@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   BoardRegular,
+  CallRegular,
   DocumentTextRegular,
   GlobeRegular,
   MailRegular,
@@ -31,6 +32,7 @@ const NAV = [
   { to: "/devices", label: "设备管理", icon: RouterRegular },
   { to: "/proxy", label: "代理管理", icon: GlobeRegular },
   { to: "/sms", label: "短信检测", icon: MailRegular },
+  { to: "/calls", label: "语音检测", icon: CallRegular },
   { to: "/automatic-tasks", label: "自动任务", icon: SendClockRegular },
   { to: "/logs", label: "实时日志", icon: DocumentTextRegular },
   { to: "/settings", label: "系统设置", icon: SettingsRegular },
@@ -120,7 +122,11 @@ export function AuthenticatedShell({
 		navItems.push({ to: "/export-proxy", label: "导出代理", icon: GlobeRegular });
 	  }
 	  const itemKey = item.to.replace(/^\//, "") || "dashboard";
-      for (const extension of sidebarPlugins.filter((entry) => (entry.contribution.after || "sms") === itemKey)) {
+      if (itemKey === "sms") continue;
+      for (const extension of sidebarPlugins.filter((entry) => {
+        const anchor = entry.contribution.after || "sms";
+        return anchor === itemKey || (itemKey === "calls" && anchor === "sms");
+      })) {
         navItems.push({
           to: `/extensions/${encodeURIComponent(extension.plugin.id)}/${encodeURIComponent(extension.contribution.id)}`,
           label: extension.contribution.label,

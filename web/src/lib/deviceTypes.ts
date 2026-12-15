@@ -19,3 +19,13 @@ export function deviceTypeImage(value?: string | null): string {
   const normalized = normalizeDeviceType(value);
   return DEVICE_TYPES.find((item) => item.value === normalized)?.image || "/ec20.png";
 }
+
+export function supportsCellularAudio(device: { deviceType: DeviceType | ""; deviceBackend: string }) {
+  return !!device.deviceType && device.deviceType !== "usb_sim_reader" && device.deviceBackend !== "pcsc";
+}
+
+export function validCellularAudioInput(value = "") {
+  const input = value.trim();
+  return !input || /^(plug)?hw:[A-Za-z0-9_-]{1,32},[0-9]{1,3}$/.test(input)
+    || /^(plug)?hw:CARD=[A-Za-z0-9_-]{1,32},DEV=[0-9]{1,3}$/.test(input);
+}

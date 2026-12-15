@@ -24,6 +24,9 @@ import (
 )
 
 const (
+	// Responses to capability probes must include the incoming voice methods
+	// that this UA supports, even though placing voice calls is disabled.
+	imsAllowedMethods       = "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS, MESSAGE, INFO"
 	smsContentType          = "application/vnd.3gpp.sms"
 	ussiContentType         = "application/vnd.3gpp.ussd"
 	sipMessageRetransmitT1  = 500 * time.Millisecond
@@ -203,16 +206,22 @@ func (session *Session) readInboundTCP(connection net.Conn) {
 		_ = connection.Close()
 	}()
 	reader := bufio.NewReader(connection)
+	packets := 0
+	session.imsLogger().Info("IMS inbound TCP accepted", "category", "vowifi", "device_id", session.request.DeviceID)
 	for {
 		packet, err := readSIPPacket(reader)
 		if err != nil {
 			if !session.isClosed() && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				session.logInboundSMS(slog.LevelWarn, "IMS protected SIP packet read failed", nil,
-					"stage", "sip_parse", "transport", "tcp",
-					"remote", connection.RemoteAddr().String(), "error", err)
+				session.imsLogger().Warn("IMS protected SIP packet read failed", "category", "vowifi",
+					"device_id", session.request.DeviceID, "stage", "sip_read", "transport", "tcp",
+					"packets_read", packets, "error", err)
+			} else if packets == 0 && !session.isClosed() {
+				session.imsLogger().Info("IMS inbound TCP closed without a SIP message",
+					"category", "vowifi", "device_id", session.request.DeviceID)
 			}
 			return
 		}
+		packets++
 		session.dispatchPacket(packet, func(response []byte) error {
 			_, err := connection.Write(response)
 			return err
@@ -377,6 +386,13 @@ func (session *Session) exchangeRuntime(
 }
 
 func (session *Session) handleSIPRequest(request *sipRequest, respond func([]byte) error) {
+	switch request.Method {
+	case "INVITE", "CANCEL", "BYE", "PRACK", "ACK", "UPDATE", "OPTIONS":
+		// Keep phone numbers, SIP identities and media descriptions out of
+		// reception diagnostics. OPTIONS and USSI are not voice call events.
+		session.imsLogger().Info("IMS inbound SIP request", "category", "vowifi",
+			"device_id", session.request.DeviceID, "sip_method", request.Method, "body_bytes", len(request.Body))
+	}
 	if session.handleUSSIRequest(request, respond) {
 		return
 	}
@@ -399,7 +415,15 @@ func (session *Session) handleSIPRequest(request *sipRequest, respond func([]byt
 	default:
 		status = 405
 	}
-	response, err := buildSIPResponse(request, status, session.fromTag)
+	var response []byte
+	var err error
+	if request.Method == "OPTIONS" {
+		response, err = buildSIPResponseWithBody(request, 200, session.fromTag, nil,
+			session.dialogContactHeader(), "Allow: "+imsAllowedMethods, "Supported: 100rel, timer",
+			"Accept: application/sdp, "+smsContentType+", "+ussiContentType+", multipart/mixed")
+	} else {
+		response, err = buildSIPResponse(request, status, session.fromTag)
+	}
 	if err != nil {
 		session.logInboundSMS(slog.LevelWarn, "IMS inbound SIP request response failed", request,
 			"stage", "sip_response_build", "error", err)
@@ -460,7 +484,7 @@ func buildSIPResponse(request *sipRequest, status int, tag string) ([]byte, erro
 	if len(via) == 0 || from == "" || to == "" || callID == "" || cseq == "" {
 		return nil, errors.New("ims: request omitted a mandatory response header")
 	}
-	if !strings.Contains(strings.ToLower(to), ";tag=") {
+	if headerParameter(to, "tag") == "" {
 		to += ";tag=" + tag
 	}
 	lines := []string{fmt.Sprintf("SIP/2.0 %d %s", status, reason)}
@@ -474,7 +498,7 @@ func buildSIPResponse(request *sipRequest, status int, tag string) ([]byte, erro
 		"CSeq: "+cseq,
 	)
 	if status == 405 {
-		lines = append(lines, "Allow: REGISTER, MESSAGE, OPTIONS")
+		lines = append(lines, "Allow: "+imsAllowedMethods)
 	}
 	if status == 415 {
 		lines = append(lines, "Accept: "+smsContentType+", "+ussiContentType)

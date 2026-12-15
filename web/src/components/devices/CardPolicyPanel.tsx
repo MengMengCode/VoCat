@@ -4,6 +4,7 @@ import { Button, Input, Tag, message } from "../ui";
 import { PolicySwitchCard } from "./PolicySwitchCard";
 import { CardPolicyAPN } from "./CardPolicyAPN";
 import { CardPolicyMBN } from "./CardPolicyMBN";
+import { CardIncomingCallPolicy } from "./CardIncomingCallPolicy";
 import { useCardPolicyToggles } from "./useCardPolicyToggles";
 import { enableVoWiFi, disableVoWiFi, setFlightMode, updateCardPolicy } from "./deviceActions";
 import type { CardPolicy } from "../../types";
@@ -143,6 +144,7 @@ export function CardPolicyPanel({ deviceId, iccid, policy, deviceOnline, onPolic
               onToggle={toggles.onAirplaneToggle}
 			/> : null}
           </div>
+          <CardIncomingCallPolicy key={iccid} iccid={iccid} />
 		  {!wifiCallingOnly ? <CardPolicyMBN
             iccid={iccid}
             policy={currentPolicy}

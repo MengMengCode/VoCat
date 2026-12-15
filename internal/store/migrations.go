@@ -609,6 +609,68 @@ func migrationStatements(version int) []string {
 				PRIMARY KEY (hardware_key, modem_record_id, iccid, imsi)
 			) WITHOUT ROWID`,
 		}
+	case 32:
+		return []string{
+			`CREATE TABLE IF NOT EXISTS incoming_call_policies (
+				iccid TEXT PRIMARY KEY,
+				action TEXT NOT NULL CHECK (action IN ('ignore','reject','record'))
+			) WITHOUT ROWID`,
+			`CREATE TABLE IF NOT EXISTS incoming_calls (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				device_id TEXT NOT NULL,
+				iccid TEXT NOT NULL DEFAULT '',
+				caller TEXT NOT NULL DEFAULT '',
+				received_at INTEGER NOT NULL,
+				environment TEXT NOT NULL CHECK (environment IN ('cellular','vowifi')),
+				action TEXT NOT NULL CHECK (action IN ('ignore','reject','record')),
+				status TEXT NOT NULL CHECK (status IN ('received','rejected','recording','recorded','unsupported','canceled','failed')),
+				audio BLOB,
+				audio_format TEXT NOT NULL DEFAULT '' CHECK (audio_format IN ('','wav','amr','awb')),
+				CHECK ((status = 'recorded') = (audio IS NOT NULL)),
+				CHECK ((status = 'recorded') = (audio_format <> ''))
+			)`,
+		}
+	case 33:
+		// v32 required audio on every recorded row. Preserve the historical
+		// outcome when the bytes expire, separately from the transcript.
+		return []string{
+			`CREATE TABLE IF NOT EXISTS voice_settings (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				audio_days INTEGER NOT NULL DEFAULT 0 CHECK (audio_days BETWEEN 0 AND 3650),
+				history_days INTEGER NOT NULL DEFAULT 0 CHECK (history_days BETWEEN 0 AND 3650),
+				delete_after INTEGER NOT NULL DEFAULT 0 CHECK (delete_after IN (0,1)),
+				enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+				account_id TEXT NOT NULL DEFAULT '',
+				token TEXT NOT NULL DEFAULT '',
+				after_call_id INTEGER NOT NULL DEFAULT 0
+			)`,
+			`INSERT OR IGNORE INTO voice_settings (id) VALUES (1)`,
+			`CREATE TABLE incoming_calls_v33 (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				device_id TEXT NOT NULL,
+				iccid TEXT NOT NULL DEFAULT '',
+				caller TEXT NOT NULL DEFAULT '',
+				received_at INTEGER NOT NULL,
+				environment TEXT NOT NULL CHECK (environment IN ('cellular','vowifi')),
+				action TEXT NOT NULL CHECK (action IN ('ignore','reject','record')),
+				status TEXT NOT NULL CHECK (status IN ('received','rejected','recording','recorded','unsupported','canceled','failed')),
+				audio BLOB,
+				audio_format TEXT NOT NULL DEFAULT '' CHECK (audio_format IN ('','wav','amr','awb')),
+				transcription_status TEXT NOT NULL DEFAULT '' CHECK (transcription_status IN ('','pending','processing','completed','failed')),
+				transcript TEXT NOT NULL DEFAULT '',
+				CHECK ((audio IS NOT NULL) = (audio_format <> '')),
+				CHECK (audio IS NULL OR status='recorded'),
+				CHECK ((transcription_status='completed') = (length(trim(transcript))>0))
+			)`,
+			`INSERT INTO incoming_calls_v33 (id,device_id,iccid,caller,received_at,environment,action,status,audio,audio_format)
+			 SELECT id,device_id,iccid,caller,received_at,environment,action,status,audio,audio_format FROM incoming_calls`,
+			`UPDATE sqlite_sequence SET seq=max(seq,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='incoming_calls'),0))
+			 WHERE name='incoming_calls_v33'`,
+			`DROP TABLE incoming_calls`,
+			`ALTER TABLE incoming_calls_v33 RENAME TO incoming_calls`,
+			`CREATE INDEX incoming_calls_expiry ON incoming_calls(received_at)`,
+			`CREATE INDEX incoming_calls_queue ON incoming_calls(id) WHERE transcription_status='pending'`,
+		}
 	default:
 		return nil
 	}

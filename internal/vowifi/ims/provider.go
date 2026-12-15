@@ -81,6 +81,9 @@ type Config struct {
 	OnUSSD func(context.Context, ReceivedUSSD) error
 	// OnIncomingCall is invoked when an incoming voice call (INVITE) is received over IMS.
 	OnIncomingCall func(context.Context, ReceivedCall) error
+	// IncomingCallPolicy may handle one new inbound call after ringing starts.
+	// A nil policy leaves incoming calls ringing for manual handling.
+	IncomingCallPolicy func(context.Context, ReceivedCall) IncomingCallDecision
 	// Logger receives structured IMS runtime diagnostics. Inbound SMS logs do
 	// not include message text or raw protocol payloads.
 	Logger *slog.Logger
@@ -90,6 +93,7 @@ type Config struct {
 type ReceivedCall struct {
 	DeviceID  string
 	IMSI      string
+	ICCID     string
 	CallID    string
 	Caller    string
 	Called    string
@@ -824,12 +828,21 @@ func newSessionWithContext(
 			proposal.encryptionAlgorithmsList = []string{"aes-cbc"}
 		}
 		session.securityProposal = proposal
+		// Incoming INVITEs with SDP can span several TCP segments. A userspace
+		// tunnel's virtual MTU does not account for both encapsulation layers.
+		// Advertise the smaller MSS on the inbound SIP listener only. Leave the
+		// selected REGISTER transport and the global MTU preference unchanged.
+		limitInbound := session.mtuCompatibility || (tunnel.DataplaneMode == "userspace" && provider.config.IncomingCallPolicy != nil)
 		protectedTCP, err := listenProtectedTCP(
 			ctx,
 			append(net.IP(nil), localIP...),
 			proposal.portServer,
-			session.mtuCompatibility,
+			limitInbound,
 		)
+		if err != nil && limitInbound && !session.mtuCompatibility && ctx.Err() == nil {
+			// Preserve ordinary registration on platforms that cannot set MSS.
+			protectedTCP, err = listenProtectedTCP(ctx, localIP, proposal.portServer, false)
+		}
 		if err != nil {
 			refreshCancel()
 			return nil, fmt.Errorf("ims: reserve protected TCP server port: %w", err)
@@ -1125,7 +1138,7 @@ func (session *Session) buildRegister(
 	contact := session.buildContact(contactAddress, session.contactOptions(registerOptions))
 
 	defaultSupported := "path, gruu"
-	defaultAllow := "REGISTER, INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, SUBSCRIBE, NOTIFY"
+	defaultAllow := imsAllowedMethods
 	supported := defaultSupported
 	if registerOptions.SupportedHeader != nil {
 		supported = *registerOptions.SupportedHeader
@@ -1587,6 +1600,15 @@ func (session *Session) applyRegistrationEvidence(response *sipResponse) error {
 	}
 	session.expiresAt = time.Now().Add(expiry)
 	session.smsContactConfirmed = smsConfirmed
+	// A successful registration may be for SMS only. Report the feature
+	// tags echoed for our contact without logging the subscriber or address.
+	contact := strings.ToLower(registeredContact)
+	session.imsLogger().Info("IMS registered contact capabilities", "category", "vowifi",
+		"device_id", session.request.DeviceID, "transport", session.transport,
+		"contact_found", registeredContact != "", "audio", strings.Contains(contact, ";audio"),
+		"mmtel", strings.Contains(contact, "icsi.mmtel"), "smsip", smsConfirmed,
+		"inbound_tcp", session.securityActive && session.protectedTCP != nil,
+		"inbound_udp", session.securityActive && session.protectedUDP != nil)
 	session.evidence = vowifi.IMSEvidence{
 		Registered:           true,
 		RegistrationState:    "registered",

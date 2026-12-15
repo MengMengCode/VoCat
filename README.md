@@ -487,6 +487,22 @@ Client configuration (Claude Code as the example):
 See [docs/API_MCP_DEVELOPMENT_PLAN.md](docs/API_MCP_DEVELOPMENT_PLAN.md) for
 the design record.
 
+## Incoming calls and local voicemail
+
+The phone entry below SMS shows incoming calls, their SIM and device, and the result of each action. Outgoing voice calls are disabled in the panel, API, Telegram, scheduled tasks, and AT terminal. Existing outgoing call schedules are disabled on upgrade.
+
+Save a separate incoming call policy for each SIM or eSIM under its card settings. By default, VoCat logs the call and lets it ring. You can also reject the call or answer and record the caller for up to five minutes.
+
+VoWiFi recording requires IMS registration and a compatible media offer. VoCat stores G.711 as WAV and preserves AMR and AMR-WB in their native formats. Recordings can be downloaded or played in supported browsers. Local SQLite backups include the recordings.
+
+Cellular calls can be handled through a confirmed AT call list or native OpenStick QMI VOICE. Ring indications alone allow logging only. With an empty audio input, supported Quectel and DJI firmware can record the downlink to temporary module storage and transfer a verified WAV. Recording time depends on available space. For other voice-capable hardware, configure a dedicated Linux downlink input such as `plughw:Modem,0` and install `arecord`. Never select a host microphone. See the [hardware matrix and verification steps](docs/voice-modules.zh-CN.md).
+
+In call details, **Delete recording** keeps the history entry and any saved transcript. **Delete call record** removes all three. Check the device, number and time before confirming. Deletion becomes available after call handling finishes. It cancels transcription for that recording, though audio already sent cannot be recalled.
+
+Open **Voice settings** on the incoming calls page. Set recording and history lifetimes independently in days (0 keeps data indefinitely, 1–3650 expires it). Every minute VoCat checks existing and new calls from their arrival time. Removing a history entry also removes its recording and transcript. Separate backups are unaffected.
+
+Online transcription is off by default. Configure a [Cloudflare Workers AI account and API token](https://developers.cloudflare.com/workers-ai/get-started/rest-api/) over a trusted HTTPS connection. Once enabled, new recordings go to Whisper large-v3-turbo for automatic language detection. Check your plan’s [free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/) and obtain permission to send recordings. Protect the local database and its backups, which contain the credential. Optional deletion after transcription only runs when nonempty text is saved. Recognition failures keep the recording subject to the normal retention limits.
+
 ## Telegram bot
 
 When Telegram notifications are enabled and both Chat ID and Admin ID are configured, the bot supports:

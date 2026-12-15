@@ -5,7 +5,6 @@ import { SmsExportModal } from "../components/sms/SmsExportModal";
 import { ApiError, apiMessage } from "../api";
 import { Button, ErrorState, PageHeader, RefreshButton, Spinner, confirmDialog, message } from "../components/ui";
 import { usePolling } from "../lib/usePolling";
-import { cx } from "../lib/utils";
 import type { DeviceListItem, SMSMessage } from "../types";
 import {
   analyzeSmsEncoding,
@@ -35,6 +34,7 @@ import {
   type ThreadQuery,
 } from "../components/sms/smsApi";
 import { ContactList } from "../components/sms/ContactList";
+import { DeviceFilterList, type DeviceFilterOption } from "../components/devices/DeviceFilterList";
 import { ThreadPanel } from "../components/sms/ThreadPanel";
 import { NewSmsModal, type NewSmsPayload } from "../components/sms/NewSmsModal";
 import { tf, tl, useI18n } from "../lib/i18n";
@@ -45,12 +45,6 @@ const MOBILE_BREAKPOINT = 980;
 interface LoadError {
   message: string;
   status?: number;
-}
-
-interface DeviceFilterOption {
-  id: string;
-  label: string;
-  healthy: boolean;
 }
 
 function toLoadError(e: unknown): LoadError {
@@ -710,36 +704,9 @@ export default function SmsPage() {
           </div>
         ) : null}
         <div className="sms-main-layout">
-          {isDesktop ? (
-            <div className="flex flex-col border-r border-gray-100 dark:border-white/10">
-              <div className="border-b border-gray-100 p-4 dark:border-white/10">
-                <div className="text-xs font-bold uppercase tracking-wider text-gray-500">{t("设备")}</div>
-              </div>
-              <div className="space-y-1 overflow-auto p-3">
-                {deviceFilters.map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => void selectDevice(d.id)}
-                    className={cx(
-                      "flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-all",
-                      selectedDevice === d.id
-                        ? "border-indigo-200 bg-indigo-50/70 dark:border-indigo-500/30 dark:bg-indigo-500/10"
-                        : "border-transparent hover:bg-gray-50/60 dark:hover:bg-white/5",
-                    )}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-bold text-gray-800 dark:text-gray-100">{d.label}</div>
-                      <div className="truncate text-xs text-gray-400">{d.id === "all" ? t("汇总全部设备检测记录") : d.id}</div>
-                    </div>
-                    {d.id !== "all" ? (
-                      <span className={cx("h-2 w-2 rounded-full", d.healthy ? "bg-green-500" : "bg-red-500")} />
-                    ) : null}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
+          {isDesktop && (
+            <DeviceFilterList deviceFilters={deviceFilters} selectedDevice={selectedDevice} onSelect={(id) => void selectDevice(id)} />
+          )}
           {showContactColumn ? (
             <ContactList
               isMobile={isMobile}

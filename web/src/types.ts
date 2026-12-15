@@ -333,6 +333,29 @@ export interface CardPolicy {
   updatedAt?: string;
 }
 
+export type IncomingCallAction = "ignore" | "reject" | "record";
+
+export interface IncomingCallPolicy {
+  iccid: string;
+  incomingCallAction: IncomingCallAction;
+}
+
+export interface IncomingCall {
+  id: number;
+  deviceId: string;
+  iccid?: string;
+  caller?: string;
+  receivedAt: string;
+  environment: "cellular" | "vowifi";
+  action: IncomingCallAction;
+  status: "received" | "rejected" | "recording" | "recorded" | "canceled" | "unsupported" | "failed";
+  hasAudio: boolean;
+  durationMs?: number;
+  audioFormat?: "wav" | "amr" | "awb";
+  transcript?: string;
+  transcriptionStatus?: "pending" | "processing" | "completed" | "failed";
+}
+
 export interface SMSContact {
   deviceId: string;
   deviceName?: string;

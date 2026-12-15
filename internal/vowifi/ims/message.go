@@ -112,10 +112,15 @@ func readSIPPacket(reader *bufio.Reader) (sipPacket, error) {
 	for header.Len() <= maxSIPHeaderBytes {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			return sipPacket{}, fmt.Errorf("ims: read SIP headers: %w", err)
+			return sipPacket{}, fmt.Errorf("ims: read SIP headers after %d bytes: %w", header.Len()+len(line), err)
+		}
+		blankLine := line == "\r\n" || line == "\n"
+		// RFC 3261 section 7.5 allows leading CRLF on a SIP stream.
+		if blankLine && header.Len() == 0 {
+			continue
 		}
 		header.WriteString(line)
-		if line == "\r\n" || line == "\n" {
+		if blankLine {
 			headerBytes := header.Bytes()
 			headerEnd, _ := findHeaderEnd(headerBytes)
 			if headerEnd < 0 {
@@ -127,8 +132,8 @@ func readSIPPacket(reader *bufio.Reader) (sipPacket, error) {
 			}
 			if contentLength > 0 {
 				body := make([]byte, contentLength)
-				if _, err := io.ReadFull(reader, body); err != nil {
-					return sipPacket{}, fmt.Errorf("ims: read SIP body: %w", err)
+				if n, err := io.ReadFull(reader, body); err != nil {
+					return sipPacket{}, fmt.Errorf("ims: read SIP body after %d of %d bytes: %w", n, contentLength, err)
 				}
 				if packet.Response != nil {
 					packet.Response.Body = body
@@ -186,11 +191,13 @@ func parseSIPHeaderBlockAny(block []byte) (sipPacket, int, error) {
 		if name == "" {
 			return sipPacket{}, 0, errors.New("ims: empty SIP header name")
 		}
-		// RFC 3261 compact forms commonly appear on bandwidth-sensitive IMS
-		// links. Canonicalize the fields used by transactions and MESSAGE.
+		// Canonicalize compact headers from RFC 3261 and the RFC 4028
+		// Session-Expires extension used by INVITE.
 		if canonical, ok := map[string]string{
 			"v": "via", "f": "from", "t": "to", "i": "call-id",
-			"l": "content-length", "c": "content-type",
+			"m": "contact", "k": "supported", "s": "subject",
+			"l": "content-length", "c": "content-type", "e": "content-encoding",
+			"x": "session-expires",
 		}[name]; ok {
 			name = canonical
 		}
@@ -241,34 +248,39 @@ func findHeaderEnd(packet []byte) (index int, delimiterSize int) {
 func splitHeaderValues(values []string) []string {
 	var result []string
 	for _, value := range values {
-		start := 0
-		quoted := false
-		escaped := false
-		angleDepth := 0
-		for index, character := range value {
-			switch {
-			case escaped:
-				escaped = false
-			case quoted && character == '\\':
-				escaped = true
-			case character == '"':
-				quoted = !quoted
-			case !quoted && character == '<':
-				angleDepth++
-			case !quoted && character == '>' && angleDepth > 0:
-				angleDepth--
-			case !quoted && angleDepth == 0 && character == ',':
-				if item := strings.TrimSpace(value[start:index]); item != "" {
-					result = append(result, item)
-				}
-				start = index + 1
+		for _, item := range splitHeaderValue(value, ',') {
+			if item != "" {
+				result = append(result, item)
 			}
-		}
-		if item := strings.TrimSpace(value[start:]); item != "" {
-			result = append(result, item)
 		}
 	}
 	return result
+}
+
+func splitHeaderValue(value string, delimiter rune) []string {
+	var result []string
+	start := 0
+	quoted := false
+	escaped := false
+	angleDepth := 0
+	for index, character := range value {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted && character == '\\':
+			escaped = true
+		case character == '"':
+			quoted = !quoted
+		case !quoted && character == '<':
+			angleDepth++
+		case !quoted && character == '>' && angleDepth > 0:
+			angleDepth--
+		case !quoted && angleDepth == 0 && character == delimiter:
+			result = append(result, strings.TrimSpace(value[start:index]))
+			start = index + 1
+		}
+	}
+	return append(result, strings.TrimSpace(value[start:]))
 }
 
 func cseqNumber(value string) (uint32, string, error) {

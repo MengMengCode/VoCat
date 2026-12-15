@@ -46,13 +46,14 @@ type linuxUserspaceInstaller struct {
 }
 
 type linuxUserspaceHandle struct {
-	ipCommand  string
-	nftCommand string
-	config     ChildSAConfig
-	tunnel     *espTunnel
-	tun        *os.File
-	tunFD      int
-	relay      NATTPacketRelay
+	incomingRTP incomingRTPReceivers
+	ipCommand   string
+	nftCommand  string
+	config      ChildSAConfig
+	tunnel      *espTunnel
+	tun         *os.File
+	tunFD       int
+	relay       NATTPacketRelay
 
 	runContext context.Context
 	cancel     context.CancelFunc
@@ -74,6 +75,18 @@ type ipCleanupCommand struct {
 }
 
 func (*linuxUserspaceHandle) DataplaneMode() string { return "userspace" }
+
+func (handle *linuxUserspaceHandle) registerIncomingRTP(
+	local *net.UDPAddr,
+	deliver func(*net.UDPAddr, []byte) bool,
+) (func(), bool) {
+	handle.mu.Lock()
+	defer handle.mu.Unlock()
+	if handle.closed {
+		return nil, false
+	}
+	return handle.incomingRTP.register(handle.config, local, deliver)
+}
 
 func (installer linuxUserspaceInstaller) Install(
 	ctx context.Context,
@@ -717,14 +730,14 @@ func (handle *linuxUserspaceHandle) copyRelayToTUN() {
 			}
 			return
 		}
-		cleartext, err := handle.tunnel.open(buffer[:count])
+		cleartext, err := openUserspaceInbound(handle.tunnel, &handle.incomingRTP, buffer[:count])
 		if err != nil {
 			// Invalid ICVs, replays, malformed padding, and packets outside the
 			// negotiated selectors are untrusted network input. Drop them
 			// without allowing a forged datagram to tear down the CHILD_SA.
 			continue
 		}
-		if !userspaceInboundPacketAllowed(cleartext) {
+		if cleartext == nil {
 			continue
 		}
 		if err := writeTUNPacket(handle.runContext, handle.tunFD, cleartext); err != nil {
@@ -851,6 +864,9 @@ func (handle *linuxUserspaceHandle) Close(ctx context.Context) error {
 	// cancellation without requiring a cross-goroutine close. Wait first so no
 	// blocked syscall can retain the interface after Close returns.
 	handle.wait.Wait()
+	handle.incomingRTP.mu.Lock()
+	handle.incomingRTP.listeners = nil
+	handle.incomingRTP.mu.Unlock()
 	cleanupErr := handle.cleanupNetwork(ctx)
 	handle.closeTUN()
 	// A terminal data-plane error is delivered exactly once through Failures.

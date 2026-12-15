@@ -1,8 +1,9 @@
 package ims
 
 import (
+	"bufio"
 	"context"
-	"io"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,13 +14,119 @@ import (
 	"vocat/internal/vowifi"
 )
 
+func TestSIPStreamDispatchesIncomingCallWithCompactHeaders(t *testing.T) {
+	policyEvents := make(chan ReceivedCall, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &Session{
+		provider: &Provider{config: Config{
+			IncomingCallPolicy: func(_ context.Context, call ReceivedCall) IncomingCallDecision {
+				policyEvents <- call
+				return IncomingCallDecision{}
+			},
+		}},
+		fromTag:        "local-tag",
+		request:        vowifi.IMSRequest{DeviceID: "test-device"},
+		refreshContext: ctx,
+	}
+	to := `"Subscriber ;tag=display" <sip:subscriber@example.test;tag=uri>`
+	wire := strings.Join([]string{
+		"", "",
+		"INVITE sip:subscriber@example.test SIP/2.0",
+		"v: SIP/2.0/TCP proxy.example.test;\t",
+		" branch = z9hG4bK-first, SIP/2.0/TCP edge.example.test;branch=z9hG4bK-second",
+		`f: "Caller ;tag=display" <tel:+447700900001>;tag`,
+		"\t= remote",
+		"t: " + to,
+		"i: compact-incoming@example.test",
+		"CSeq: 1 INVITE",
+		"m: <sip:caller@proxy.example.test;transport=tcp>",
+		"k: timer",
+		"x: 1800;refresher=uac",
+		"c: application/sdp",
+		"l: 5", "", "v=0\r\n",
+	}, "\r\n")
+	stream := bufio.NewReader(strings.NewReader(wire))
+	packet, err := readSIPPacket(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packet.Request == nil || string(packet.Request.Body) != "v=0\r\n" ||
+		packet.Request.value("Content-Type") != "application/sdp" ||
+		packet.Request.value("Session-Expires") != "1800;refresher=uac" {
+		t.Fatalf("unexpected compact INVITE: %#v", packet.Request)
+	}
+	var ringing []byte
+	session.dispatchPacket(packet, func(response []byte) error {
+		ringing = response
+		return nil
+	})
+	pending := session.calls["compact-incoming@example.test"]
+	if pending == nil || pending.target != "sip:caller@proxy.example.test;transport=tcp" ||
+		pending.incoming.branch != "z9hG4bK-first" || pending.incoming.peerTag != "remote" {
+		t.Fatalf("incoming dialog = %#v", pending)
+	}
+	response, err := parseSIPResponse(ringing)
+	if err != nil {
+		t.Fatalf("parse ringing response: %v", err)
+	}
+	if response.StatusCode != 180 || response.value("To") != to+";tag="+pending.incoming.localTag {
+		t.Fatalf("ringing response = %q", ringing)
+	}
+	select {
+	case event := <-policyEvents:
+		if event.DeviceID != "test-device" || event.CallID != pending.callID || event.Caller != "+447700900001" {
+			t.Fatalf("policy event = %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("incoming call policy was not invoked")
+	}
+}
+
+func TestCallResponsePreservesExistingToTagWithWhitespace(t *testing.T) {
+	to := `"Subscriber ;tag=display" <sip:subscriber@example.test;tag=uri>; TaG = local`
+	request := &sipRequest{Method: "BYE", Headers: map[string][]string{
+		"via":     {"SIP/2.0/TCP proxy.example.test;branch=z9hG4bK-bye"},
+		"from":    {"<sip:caller@example.test>;tag=remote"},
+		"to":      {to},
+		"call-id": {"bye@example.test"},
+		"cseq":    {"2 BYE"},
+	}}
+	wire, err := buildSIPResponseWithBody(request, 200, "another-tag", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := parseSIPResponse(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := response.value("To"); got != to || headerParameter(got, "tag") != "local" {
+		t.Fatalf("To = %q, want %q", got, to)
+	}
+}
+
+func TestHeaderParameterIgnoresQuotedValuesAndLaterViaHops(t *testing.T) {
+	for _, test := range []struct{ header, parameter string }{
+		{`"Caller \";tag=fake" <sip:caller@example.test>;note=";tag=hidden"`, "tag"},
+		{`<sip:caller@example.test>;tag="not-a-token"`, "tag"},
+		{`<sip:caller@example.test;tag=fake>`, "tag"},
+		{`SIP/2.0/TCP top.example.test;received=192.0.2.1, SIP/2.0/TCP next.example.test;branch=z9hG4bK-later`, "branch"},
+	} {
+		if got := headerParameter(test.header, test.parameter); got != "" {
+			t.Errorf("headerParameter(%q, %q) = %q", test.header, test.parameter, got)
+		}
+	}
+}
+
 func TestIncomingCallCanRingAndAnswerWithMediaOffer(t *testing.T) {
 	client, peer := net.Pipe()
 	defer client.Close()
 	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	session := &Session{
 		fromTag: "local-tag", calls: make(map[string]*imsCall), conn: client,
-		identity: identitySet{user: "subscriber"}, transport: "udp",
+		identity: identitySet{user: "subscriber"}, transport: "udp", refreshContext: ctx,
 	}
 	packet, err := parseSIPPacket([]byte(strings.Join([]string{
 		"INVITE sip:subscriber@example.test SIP/2.0",
@@ -55,6 +162,28 @@ func TestIncomingCallCanRingAndAnswerWithMediaOffer(t *testing.T) {
 	if !strings.Contains(string(responses[1]), "Contact: <sip:subscriber@pipe;transport=udp>") {
 		t.Fatalf("answer omitted dialog Contact: %q", responses[1])
 	}
+	defer session.finishCall(answered.ID, "ended", 0, "")
+	answer, err := parseSIPPacket(responses[1])
+	if err != nil || answer.Response == nil {
+		t.Fatalf("parse answer: %v", err)
+	}
+	to := answer.Response.value("To")
+	request, err := parseSIPPacket([]byte(strings.Join([]string{
+		"UPDATE sip:subscriber@example.test SIP/2.0",
+		"Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-update",
+		"From: <tel:+447700900001>;tag=remote", "To: " + to, "Call-ID: " + answered.ID,
+		"CSeq: 2 UPDATE", "Content-Length: 0", "", "",
+	}, "\r\n")))
+	if err != nil || request.Request == nil {
+		t.Fatalf("parse in-dialog UPDATE: %v", err)
+	}
+	session.handleSIPRequest(request.Request, func(response []byte) error {
+		updated, err := parseSIPPacket(response)
+		if err != nil || updated.Response == nil || updated.Response.StatusCode != 200 || updated.Response.value("To") != to {
+			t.Fatalf("in-dialog update changed the receiving dialog: %s", response)
+		}
+		return nil
+	})
 }
 
 func TestIncomingCallCanBeRejected(t *testing.T) {
@@ -129,118 +258,6 @@ func TestIncomingCallTriggersOnIncomingCallCallback(t *testing.T) {
 	}
 }
 
-func TestRejectedOutgoingCallRetainsSIPReason(t *testing.T) {
-	session := &Session{calls: make(map[string]*imsCall)}
-	call := &imsCall{public: vowifi.Call{ID: "rejected", State: "dialing"}}
-	session.calls[call.public.ID] = call
-	session.finishCall(call.public.ID, "failed", 484, "Address Incomplete\r\nignored")
-	calls := session.Calls()
-	if len(calls) != 1 || calls[0].State != "failed" || calls[0].SIPCode != 484 ||
-		calls[0].Reason != "Address Incomplete ignored" || calls[0].EndedAt == nil {
-		t.Fatalf("rejected call = %#v", calls)
-	}
-}
-
-func TestCancelledOutgoingInviteDoesNotBecomeFailedOn487(t *testing.T) {
-	call := &imsCall{
-		public:     vowifi.Call{ID: "cancelled", State: "dialing"},
-		callID:     "cancelled",
-		responses:  make(chan *sipResponse, 1),
-		terminated: true,
-	}
-	session := &Session{
-		calls:          map[string]*imsCall{call.callID: call},
-		transactions:   make(map[sipTransactionKey]chan *sipResponse),
-		refreshContext: context.Background(),
-	}
-	key := sipTransactionKey{callID: call.callID, cseq: 1, method: "INVITE"}
-	go session.watchOutgoingCall(call, key)
-	call.responses <- &sipResponse{StatusCode: 487, Reason: "Request Terminated"}
-
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		calls := session.Calls()
-		if len(calls) == 1 && calls[0].EndedAt != nil {
-			if calls[0].State != "ended" || calls[0].SIPCode != 487 {
-				t.Fatalf("cancelled INVITE = %#v", calls[0])
-			}
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("cancelled INVITE did not reach a terminal state")
-}
-
-func TestValidCallNumber(t *testing.T) {
-	if !validCallNumber("+447700900000") || validCallNumber("12\r\nBYE") {
-		t.Fatal("call number validation mismatch")
-	}
-}
-
-func TestOutgoingLocalNumberUsesIMSPhoneContextAndMMTelHeaders(t *testing.T) {
-	client, peer := net.Pipe()
-	defer peer.Close()
-	refreshContext, cancelRefresh := context.WithCancel(context.Background())
-	defer cancelRefresh()
-	session := &Session{
-		provider: &Provider{config: Config{
-			UserAgent:    "VoCat Test",
-			SecurityMode: SecurityDisabled,
-		}},
-		request: vowifi.IMSRequest{Identity: vowifi.SIMIdentity{
-			HomeMCC: "234", HomeMNC: "33", IMSI: "234330000000001", ICCID: "8944300000000000000",
-		}},
-		identity: identitySet{
-			domain: "ims.mnc033.mcc234.3gppnetwork.org",
-			public: "sip:234330000000001@ims.mnc033.mcc234.3gppnetwork.org",
-			user:   "234330000000001",
-		},
-		endpoint:       pcscfEndpoint{host: "pcscf.test", port: 5060},
-		transport:      "tcp",
-		conn:           client,
-		fromTag:        "local-tag",
-		instanceID:     "urn:uuid:00000000-0000-4000-8000-000000000001",
-		cseq:           1,
-		transactions:   make(map[sipTransactionKey]chan *sipResponse),
-		calls:          make(map[string]*imsCall),
-		refreshContext: refreshContext,
-		evidence: vowifi.IMSEvidence{
-			PAssociatedURI: []string{"<tel:+447700900123>"},
-			ServiceRoute:   []string{"<sip:route.ims.test;lr>"},
-		},
-	}
-	wireResult := make(chan string, 1)
-	go func() {
-		packet, _ := io.ReadAll(peer)
-		wireResult <- string(packet)
-	}()
-
-	call, err := session.DialCall(context.Background(), "888")
-	if err != nil {
-		t.Fatal(err)
-	}
-	session.finishCall(call.ID, "ended", 0, "test complete")
-	cancelRefresh()
-	_ = client.Close()
-	wire := <-wireResult
-
-	for _, expected := range []string{
-		"INVITE tel:888;phone-context=ims.mnc033.mcc234.3gppnetwork.org SIP/2.0\r\n",
-		"To: <tel:888;phone-context=ims.mnc033.mcc234.3gppnetwork.org>\r\n",
-		"From: <sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org>;tag=local-tag\r\n",
-		"P-Preferred-Identity: <tel:+447700900123>\r\n",
-		"P-Preferred-Service: " + mmtelServiceURN + "\r\n",
-		`Accept-Contact: *;+g.3gpp.icsi-ref="` + mmtelFeatureTag + `"` + "\r\n",
-		"P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=" + defaultPANIWLANNode + "\r\n",
-		"User-Agent: VoCat Test\r\n",
-		"Accept: application/sdp\r\n",
-	} {
-		if !strings.Contains(wire, expected) {
-			t.Fatalf("INVITE omitted %q:\n%s", expected, wire)
-		}
-	}
-}
-
 func TestDialogRequestOmitsPAccessNetworkInfoWhenProfileDisablesPANI(t *testing.T) {
 	profileDir := t.TempDir()
 	profile := `{"version":1,"profiles":[{"id":"test-pani-disabled","match":{"home_plmns":["00101"]},"ims":{"pani_enabled":false}}]}`
@@ -291,90 +308,10 @@ func TestDialogRequestOmitsPAccessNetworkInfoWhenProfileDisablesPANI(t *testing.
 	}
 }
 
-func TestCallOriginatingIdentitiesFallBackToRegisteredIMPU(t *testing.T) {
-	session := &Session{
-		identity: identitySet{
-			domain: "ims.mnc033.mcc234.3gppnetwork.org",
-			public: "sip:234330000000001@ims.mnc033.mcc234.3gppnetwork.org",
-		},
-	}
-	from, preferred, source := session.callOriginatingIdentitiesLocked(vowifi.CarrierProfile{})
-	if from != session.identity.public || preferred != session.identity.public || source != "registered_impu" {
-		t.Fatalf("fallback identities = (%q, %q, %q)", from, preferred, source)
-	}
-}
-
-func TestCallTargetURIUsesPhoneContextOnlyForLocalNumbers(t *testing.T) {
-	domain := "ims.mnc033.mcc234.3gppnetwork.org"
-	if got := callTargetURI("888", domain, vowifi.CarrierProfile{IMSDialURIScheme: "tel"}); got != "tel:888;phone-context="+domain {
-		t.Fatalf("local target = %q", got)
-	}
-	if got := callTargetURI("+447700900123", domain, vowifi.CarrierProfile{IMSDialURIScheme: "tel"}); got != "tel:+447700900123" {
-		t.Fatalf("global target = %q", got)
-	}
-	if got := callTargetURI("888", domain, vowifi.CarrierProfile{IMSDialURIScheme: "sip"}); got != "sip:888@"+domain {
-		t.Fatalf("SIP target = %q", got)
-	}
-	if got := callTargetURI("888", domain, vowifi.CarrierProfile{IMSDialURIScheme: "sip", IMSUserEqPhone: true}); got != "sip:888@"+domain+";user=phone" {
-		t.Fatalf("SIP user=phone target = %q", got)
-	}
-}
-
-func TestCallResponseDiagnosticIncludesNetworkReason(t *testing.T) {
-	response := &sipResponse{
-		StatusCode: 487,
-		Reason:     "Request Terminated",
-		Headers: map[string][]string{
-			"reason": {`Q.850;cause=31;text="Normal, unspecified"`},
-		},
-	}
-	want := `Request Terminated; Reason: Q.850;cause=31;text="Normal, unspecified"`
-	if got := callResponseDiagnostic(response); got != want {
-		t.Fatalf("diagnostic = %q, want %q", got, want)
-	}
-}
-
-func TestRejectedInviteACKUsesOriginalTransaction(t *testing.T) {
-	client, peer := net.Pipe()
-	defer client.Close()
-	defer peer.Close()
-	session := &Session{
-		provider:  &Provider{config: Config{UserAgent: "VoCat Test"}},
-		request:   vowifi.IMSRequest{Identity: vowifi.SIMIdentity{HomeMCC: "234", HomeMNC: "33"}},
-		identity:  identitySet{domain: "ims.mnc033.mcc234.3gppnetwork.org"},
-		transport: "tcp",
-		conn:      client,
-	}
-	call := &imsCall{
-		callID:       "call-1",
-		inviteTarget: "sip:888@ims.mnc033.mcc234.3gppnetwork.org",
-		from:         "<sip:+447700900123@ims.mnc033.mcc234.3gppnetwork.org>;tag=local",
-		to:           "<sip:888@ims.mnc033.mcc234.3gppnetwork.org>",
-		branch:       "original-branch",
-		cseq:         41,
-		routes:       []string{"<sip:pcscf.test;lr>"},
-	}
-	response := &sipResponse{StatusCode: 487, Headers: map[string][]string{
-		"to": {"<sip:888@ims.mnc033.mcc234.3gppnetwork.org>;tag=tas"},
-	}}
-	ackResult := make(chan string, 1)
-	go func() {
-		buffer := make([]byte, 4096)
-		count, _ := peer.Read(buffer)
-		ackResult <- string(buffer[:count])
-	}()
-	if err := session.sendRejectedInviteACK(call, response); err != nil {
-		t.Fatal(err)
-	}
-	ack := <-ackResult
-	for _, expected := range []string{
-		"ACK sip:888@ims.mnc033.mcc234.3gppnetwork.org SIP/2.0\r\n",
-		"branch=z9hG4bKoriginal-branch;rport",
-		"To: <sip:888@ims.mnc033.mcc234.3gppnetwork.org>;tag=tas\r\n",
-		"CSeq: 41 ACK\r\n",
-	} {
-		if !strings.Contains(ack, expected) {
-			t.Fatalf("rejected INVITE ACK omitted %q:\n%s", expected, ack)
-		}
+func TestVoWiFiVoiceDialIsDisabledWithoutASession(t *testing.T) {
+	session := &Session{}
+	call, err := session.DialCall(context.Background(), "+15550101000")
+	if !errors.Is(err, vowifi.ErrOutboundVoiceDisabled) || call.ID != "" {
+		t.Fatalf("voice dial = %+v, %v", call, err)
 	}
 }

@@ -8,12 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"vocat/internal/device"
 	"vocat/internal/modem"
 	"vocat/internal/store"
-	"vocat/internal/vowifi"
 )
-
-const maxCallDuration = 10 * time.Minute
 
 func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config store.Device, physicalID string) bool {
 	if !requireMethod(w, r, http.MethodGet) {
@@ -44,7 +42,7 @@ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config stor
 			"this modem firmware does not implement the call list query (AT+CLCC)")
 		return true
 	}
-	response, err := s.devices.ExecuteAT(r.Context(), physicalID, "AT+CLCC")
+	response, err := s.cellularCallList(r.Context(), physicalID)
 	if err != nil {
 		s.writeDeviceError(w, err)
 		return true
@@ -64,31 +62,11 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 	if !requireMethod(w, r, http.MethodPost) {
 		return true
 	}
-	command := ""
-	duration := time.Duration(0)
-	number := ""
 	callID := ""
 	switch action {
 	case "dial":
-		var request struct {
-			Number          string `json:"number"`
-			DurationSeconds int    `json:"duration_seconds"`
-		}
-		if err := s.decodeJSON(w, r, &request); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return true
-		}
-		number = strings.TrimSpace(request.Number)
-		if !validDialNumber(number) {
-			writeError(w, http.StatusBadRequest, "invalid_number", "phone number is invalid")
-			return true
-		}
-		duration = time.Duration(request.DurationSeconds) * time.Second
-		if duration < 0 || duration > maxCallDuration {
-			writeError(w, http.StatusBadRequest, "invalid_duration", "duration_seconds must be 0 (no automatic hang-up) or between 1 and 600")
-			return true
-		}
-		command = "ATD" + number + ";"
+		writeOutboundVoiceDisabled(w)
+		return true
 	case "answer":
 		var request struct {
 			CallID string `json:"call_id"`
@@ -98,7 +76,6 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			return true
 		}
 		callID = strings.TrimSpace(request.CallID)
-		command = "ATA"
 	case "hangup":
 		var request struct {
 			CallID string `json:"call_id"`
@@ -108,7 +85,6 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			return true
 		}
 		callID = strings.TrimSpace(request.CallID)
-		command = "ATH"
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "call action not found")
 		return true
@@ -124,8 +100,6 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 		var result any
 		var err error
 		switch action {
-		case "dial":
-			result, err = controller.DialCall(r.Context(), config.ID, number)
 		case "answer":
 			callID, err = resolveVoWiFiCallID(controller, config.ID, callID, "ringing")
 			if err == nil {
@@ -140,56 +114,60 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 		if err != nil {
 			s.logger.Warn("VoWiFi call operation failed",
 				"category", "call", "event", "call."+action,
-				"device_id", config.ID, "number", number, "call_id", callID,
+				"device_id", config.ID, "call_id", callID,
 				"transport", transport, "raw_error", err,
 			)
 			writeError(w, http.StatusBadGateway, "vowifi_call_failed", err.Error())
 			return true
 		}
-		if action == "dial" {
-			if call, ok := result.(vowifi.Call); ok {
-				callID = call.ID
-			}
-			if duration > 0 {
-				go s.hangupVoWiFiAfter(config.ID, callID, duration)
-			}
-		}
 		s.recordAudit(r.Context(), "admin", "call."+action, "device", config.ID, "success", transport)
 		writeJSON(w, http.StatusAccepted, map[string]any{"data": map[string]any{
-			"accepted": true, "action": action, "number": number, "call_id": callID,
-			"duration_seconds": int(duration / time.Second), "transport": transport, "call": result,
+			"accepted": true, "action": action, "number": "", "call_id": callID,
+			"duration_seconds": 0, "transport": transport, "call": result,
 		}})
 		return true
 	}
-	operationContext, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	response, err := s.devices.ExecuteAT(operationContext, physicalID, command)
-	cancel()
-	if err != nil {
-		s.writeDeviceError(w, err)
-		return true
-	}
-	if !strings.EqualFold(strings.TrimSpace(response.Final), "OK") {
-		s.logger.Warn("cellular call operation rejected",
-			"category", "call", "event", "call."+action,
-			"device_id", config.ID, "number", number, "transport", transport,
-			"modem_final", response.Final, "raw_response", response.Text(),
-		)
-		writeError(w, http.StatusBadGateway, "call_rejected", "modem did not accept the call action")
-		return true
-	}
-	if action == "dial" {
-		if duration > 0 {
-			go s.hangupAfter(config.ID, physicalID, duration)
+	callIndex := 0
+	if callID != "" {
+		var err error
+		callIndex, err = strconv.Atoi(callID)
+		if err != nil || callIndex < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_call_id", "cellular call_id must be a positive call index")
+			return true
 		}
+	}
+	operationContext, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if err := s.applyManualCellularCallAction(operationContext, physicalID, callIndex, action == "answer"); err != nil {
+		switch {
+		case errors.Is(err, device.ErrCellularCallControlUnavailable):
+			writeError(w, http.StatusNotImplemented, "clcc_unsupported", err.Error())
+		case errors.Is(err, device.ErrCellularCallNotMatched):
+			writeError(w, http.StatusConflict, "cellular_call_changed", err.Error())
+		default:
+			s.writeDeviceError(w, err)
+		}
+		return true
 	}
 	s.recordAudit(r.Context(), "admin", "call."+action, "device", config.ID, "success", transport)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"data": map[string]any{
-			"accepted": true, "action": action, "number": number,
-			"duration_seconds": int(duration / time.Second), "transport": transport,
+			"accepted": true, "action": action, "number": "",
+			"duration_seconds": 0, "transport": transport,
 		},
 	})
 	return true
+}
+
+// The modem manager verifies the live call and sends the action in one device operation.
+func (s *Server) applyManualCellularCallAction(ctx context.Context, physicalID string, index int, answer bool) error {
+	controller, ok := s.devices.(interface {
+		ApplyManualCellularCallAction(context.Context, string, int, bool) error
+	})
+	if !ok {
+		return device.ErrCellularCallControlUnavailable
+	}
+	return controller.ApplyManualCellularCallAction(ctx, physicalID, index, answer)
 }
 
 func resolveVoWiFiCallID(controller VoWiFiCallController, deviceID, id, requiredState string) (string, error) {
@@ -208,19 +186,25 @@ func resolveVoWiFiCallID(controller VoWiFiCallController, deviceID, id, required
 	return "", errors.New("no matching active call")
 }
 
-func (s *Server) hangupVoWiFiAfter(deviceID, callID string, duration time.Duration) {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	<-timer.C
-	controller, ok := s.vowifi.(VoWiFiCallController)
-	if !ok {
-		return
+func writeOutboundVoiceDisabled(w http.ResponseWriter) {
+	writeError(w, http.StatusForbidden, "outbound_voice_disabled", "voice calling is receive-only")
+}
+
+type nativeCallReader interface {
+	NativeCellularCalls(context.Context, string) (modem.Response, error)
+}
+
+func (s *Server) cellularCallList(ctx context.Context, id string) (modem.Response, error) {
+	if reader, ok := s.devices.(nativeCallReader); ok {
+		entry, err := s.devices.Get(id)
+		if err != nil {
+			return modem.Response{}, err
+		}
+		if entry.Candidate.QMIControl != "" {
+			return reader.NativeCellularCalls(ctx, id)
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := controller.HangupCall(ctx, deviceID, callID); err != nil {
-		s.logger.Warn("automatic VoWiFi call hangup failed", "device_id", deviceID, "call_id", callID, "error", err)
-	}
+	return s.devices.ExecuteAT(ctx, id, "AT+CLCC")
 }
 
 // supportsCLCC reports whether the device firmware implements AT+CLCC.
@@ -258,17 +242,6 @@ func (s *Server) callTransport(deviceID string) string {
 	return "cellular"
 }
 
-func (s *Server) hangupAfter(deviceID, physicalID string, duration time.Duration) {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	<-timer.C
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if _, err := s.devices.ExecuteAT(ctx, physicalID, "ATH"); err != nil {
-		s.logger.Warn("automatic call hangup failed", "device_id", deviceID, "error", err)
-	}
-}
-
 func validDialNumber(value string) bool {
 	if len(value) < 2 || len(value) > 32 {
 		return false
@@ -286,20 +259,30 @@ func parseCLCC(response modem.Response) []map[string]any {
 	result := make([]map[string]any, 0)
 	for _, line := range response.Lines {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(strings.ToUpper(line), "+CLCC:") {
+		const prefix = "+CLCC:"
+		if !strings.HasPrefix(strings.ToUpper(line), prefix) {
 			continue
 		}
-		fields := strings.Split(strings.TrimSpace(strings.TrimPrefix(line, "+CLCC:")), ",")
+		fields := strings.Split(strings.TrimSpace(line[len(prefix):]), ",")
 		if len(fields) < 5 {
 			continue
 		}
-		integer := func(index int) int {
-			value, _ := strconv.Atoi(strings.TrimSpace(fields[index]))
-			return value
+		var values [5]int
+		valid := true
+		for index := range values {
+			value, err := strconv.Atoi(strings.TrimSpace(fields[index]))
+			if err != nil || value < 0 {
+				valid = false
+				break
+			}
+			values[index] = value
+		}
+		if !valid || values[0] == 0 || values[1] > 1 || values[4] > 1 {
+			continue
 		}
 		call := map[string]any{
-			"index": integer(0), "direction": integer(1), "state": integer(2),
-			"mode": integer(3), "multiparty": integer(4), "raw": line,
+			"index": values[0], "direction": values[1], "state": values[2],
+			"mode": values[3], "multiparty": values[4], "raw": line,
 		}
 		if len(fields) > 5 {
 			call["number"] = strings.Trim(strings.TrimSpace(fields[5]), `"`)

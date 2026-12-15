@@ -15,6 +15,7 @@ import (
 
 	"vocat/internal/device"
 	"vocat/internal/exportproxy"
+	"vocat/internal/modem"
 	"vocat/internal/store"
 )
 
@@ -61,6 +62,9 @@ func (s *Server) StartAutomaticTasks(ctx context.Context) {
 	}
 	scheduler := &automaticTaskScheduler{server: s, ctx: ctx, queues: make(map[string]chan store.AutomaticTaskRun)}
 	s.automaticTasks = scheduler
+	if err := s.store.DisableOutboundAutomaticTasks(ctx); err != nil {
+		s.logger.Warn("disable obsolete outbound call tasks", "error", err)
+	}
 	queued, err := s.store.RecoverAutomaticTaskRuns(ctx, time.Now().UTC())
 	if err != nil {
 		s.logger.Warn("recover automatic tasks", "error", err)
@@ -260,9 +264,6 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	case "sms":
 		progress("正在发送短信")
 		output, err = s.executeAutomaticSMS(ctx, task, payload)
-	case "call":
-		progress("正在发起通话")
-		output, err = s.executeAutomaticCall(ctx, task, payload)
 	case "cellular_attach":
 		output = "已注册蜂窝网络，未启用数据连接"
 	case "public_ip":
@@ -670,26 +671,6 @@ func automaticSMSRetrySafe(body []byte) bool {
 	return payload.Data.PartsAttempted == 0 && payload.Data.PartsAccepted == 0
 }
 
-func (s *Server) executeAutomaticCall(ctx context.Context, task store.AutomaticTask, payload automaticTaskPayload) (string, error) {
-	config, err := s.store.Device(ctx, task.DeviceID)
-	if err != nil {
-		return "", err
-	}
-	_, physicalID, present := s.physicalForConfig(config)
-	if !present {
-		return "", errors.New("configured device is offline")
-	}
-	body, _ := json.Marshal(map[string]any{"number": payload.Phone, "duration_seconds": payload.DurationSeconds})
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/devices/calls/dial", bytes.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	s.handleCallAction(recorder, request, config, physicalID, "dial")
-	if recorder.Code < 200 || recorder.Code >= 300 {
-		return "", fmt.Errorf("dial failed (HTTP %d): %s", recorder.Code, compactAutomaticResponse(recorder.Body.Bytes()))
-	}
-	return fmt.Sprintf("已拨打 %s，将在 %d 秒后自动挂断", payload.Phone, payload.DurationSeconds), nil
-}
-
 func (s *Server) executeAutomaticPublicIP(ctx context.Context, config store.Device, iccid string) (string, error) {
 	if strings.TrimSpace(config.Interface) == "" {
 		return "", errors.New("device has no cellular network interface")
@@ -865,7 +846,7 @@ func (s *Server) handleAutomaticTasks(w http.ResponseWriter, r *http.Request) {
 		if !s.developerActive(r.Context()) {
 			visible := tasks[:0]
 			for _, task := range tasks {
-				if validateAutomaticTaskAvailability(false, task.TaskType, task.Environment) == nil {
+				if task.TaskType == "call" || validateAutomaticTaskAvailability(false, task.TaskType, task.Environment) == nil {
 					visible = append(visible, task)
 				}
 			}
@@ -875,7 +856,7 @@ func (s *Server) handleAutomaticTasks(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		task, err := s.decodeAutomaticTask(r, 0)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_automatic_task", err.Error())
+			writeAutomaticTaskInputError(w, err)
 			return
 		}
 		saved, err := s.store.SaveAutomaticTask(r.Context(), task)
@@ -895,7 +876,7 @@ func (s *Server) handleAutomaticTask(w http.ResponseWriter, r *http.Request, id 
 	case http.MethodPut:
 		task, err := s.decodeAutomaticTask(r, id)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_automatic_task", err.Error())
+			writeAutomaticTaskInputError(w, err)
 			return
 		}
 		saved, err := s.store.SaveAutomaticTask(r.Context(), task)
@@ -914,6 +895,14 @@ func (s *Server) handleAutomaticTask(w http.ResponseWriter, r *http.Request, id 
 		w.Header().Set("Allow", "PUT, DELETE")
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 	}
+}
+
+func writeAutomaticTaskInputError(w http.ResponseWriter, err error) {
+	if errors.Is(err, modem.ErrOutboundVoiceDisabled) {
+		writeOutboundVoiceDisabled(w)
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_automatic_task", err.Error())
 }
 
 func (s *Server) handleAutomaticTaskRuns(w http.ResponseWriter, r *http.Request) {
@@ -942,13 +931,21 @@ func (s *Server) handleAutomaticTaskRunNow(w http.ResponseWriter, r *http.Reques
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if s.automaticTasks == nil {
-		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable", "automatic task scheduler is unavailable")
-		return
-	}
 	task, err := s.store.AutomaticTask(r.Context(), id)
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if err := validateAutomaticTaskAvailability(s.developerActive(r.Context()), task.TaskType, task.Environment); err != nil {
+		if errors.Is(err, modem.ErrOutboundVoiceDisabled) {
+			writeOutboundVoiceDisabled(w)
+			return
+		}
+		writeError(w, http.StatusNotFound, "task_unavailable", err.Error())
+		return
+	}
+	if s.automaticTasks == nil {
+		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable", "automatic task scheduler is unavailable")
 		return
 	}
 	config, err := s.store.Device(r.Context(), task.DeviceID)
@@ -958,10 +955,6 @@ func (s *Server) handleAutomaticTaskRunNow(w http.ResponseWriter, r *http.Reques
 	}
 	if err := validateAutomaticTaskDeviceCapabilities(config, task.TaskType, task.Environment); err != nil {
 		writeError(w, http.StatusConflict, "wifi_calling_only_device", err.Error())
-		return
-	}
-	if err := validateAutomaticTaskAvailability(s.developerActive(r.Context()), task.TaskType, task.Environment); err != nil {
-		writeError(w, http.StatusNotFound, "task_unavailable", err.Error())
 		return
 	}
 	run, err := s.store.QueueAutomaticTaskNow(r.Context(), task)
@@ -998,6 +991,19 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 	request.Name, request.DeviceID = strings.TrimSpace(request.Name), strings.TrimSpace(request.DeviceID)
 	request.ProfileICCID, request.ProfileAID = strings.TrimSpace(request.ProfileICCID), strings.TrimSpace(request.ProfileAID)
 	request.TaskType, request.Environment = strings.ToLower(strings.TrimSpace(request.TaskType)), strings.ToLower(strings.TrimSpace(request.Environment))
+	if request.TaskType == "call" {
+		if id == 0 || request.Enabled {
+			return store.AutomaticTask{}, modem.ErrOutboundVoiceDisabled
+		}
+		previous, err := s.store.AutomaticTask(r.Context(), id)
+		if err != nil || previous.TaskType != "call" {
+			return store.AutomaticTask{}, modem.ErrOutboundVoiceDisabled
+		}
+		// Legacy voice tasks may be disabled without rewriting their details,
+		// even when their original device or profile is no longer present.
+		previous.Enabled = false
+		return previous, nil
+	}
 	if request.Name == "" || request.DeviceID == "" || request.ProfileICCID == "" {
 		return store.AutomaticTask{}, errors.New("name, device, and eSIM profile are required")
 	}
@@ -1008,7 +1014,7 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 	if request.Environment != "vowifi" && request.Environment != "cellular" {
 		return store.AutomaticTask{}, errors.New("environment must be vowifi or cellular")
 	}
-	if request.TaskType != "sms" && request.TaskType != "call" && request.TaskType != "public_ip" && request.TaskType != "cellular_attach" {
+	if request.TaskType != "sms" && request.TaskType != "public_ip" && request.TaskType != "cellular_attach" {
 		return store.AutomaticTask{}, errors.New("unsupported task type")
 	}
 	if request.TaskType == "public_ip" && request.Environment != "cellular" {
@@ -1030,9 +1036,6 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 		if blocked, reason := device.BlockedSMSDestination(request.Payload.Phone); blocked {
 			return store.AutomaticTask{}, errors.New(reason)
 		}
-	}
-	if request.TaskType == "call" && (!validDialNumber(request.Payload.Phone) || request.Payload.DurationSeconds < 1 || request.Payload.DurationSeconds > 600) {
-		return store.AutomaticTask{}, errors.New("call phone is required and automatic hang-up must be 1-600 seconds")
 	}
 	request.Timezone = strings.TrimSpace(request.Timezone)
 	if request.Timezone == "" {
@@ -1067,6 +1070,9 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 }
 
 func validateAutomaticTaskAvailability(available bool, taskType, environment string) error {
+	if taskType == "call" {
+		return modem.ErrOutboundVoiceDisabled
+	}
 	if taskType == "cellular_attach" && environment != "cellular" {
 		return errors.New("cellular registration tasks must use cellular direct mode")
 	}
@@ -1083,8 +1089,8 @@ func validateAutomaticTaskDeviceCapabilities(config store.Device, taskType, envi
 	if environment != "vowifi" {
 		return errors.New("USB SIM reader tasks must use the VoWiFi environment")
 	}
-	if taskType != "sms" && taskType != "call" {
-		return errors.New("USB SIM readers support only VoWiFi SMS and call tasks")
+	if taskType != "sms" {
+		return errors.New("USB SIM readers support only VoWiFi SMS tasks")
 	}
 	return nil
 }

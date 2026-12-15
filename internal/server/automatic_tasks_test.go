@@ -52,7 +52,7 @@ func TestUSBSIMReaderAutomaticTasksRequireVoWiFi(t *testing.T) {
 		wantError   bool
 	}{
 		{taskType: "sms", environment: "vowifi"},
-		{taskType: "call", environment: "vowifi"},
+		{taskType: "call", environment: "vowifi", wantError: true},
 		{taskType: "sms", environment: "cellular", wantError: true},
 		{taskType: "public_ip", environment: "cellular", wantError: true},
 	} {
@@ -71,9 +71,10 @@ func TestAutomaticTaskAvailabilityHidesRestrictedPaths(t *testing.T) {
 		wantError   bool
 	}{
 		{false, "sms", "vowifi", false},
-		{false, "call", "vowifi", false},
+		{false, "call", "vowifi", true},
 		{false, "sms", "cellular", false},
-		{false, "call", "cellular", false},
+		{false, "call", "cellular", true},
+		{true, "call", "vowifi", true},
 		{false, "public_ip", "cellular", true},
 		{true, "public_ip", "cellular", false},
 	} {

@@ -43,6 +43,7 @@ export interface AddDeviceForm {
   esimTransport: string;
   atPort: string;
   controlDevice: string;
+  audioDevice: string;
   deviceBackend: string;
 	 simPin: string;
 }

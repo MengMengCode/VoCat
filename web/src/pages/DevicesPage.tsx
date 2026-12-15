@@ -5,6 +5,7 @@ import { api, apiMessage, camelize } from "../api";
 import type { CardPolicy, DeviceConfig, DeviceListItem, DiscoveredDevice } from "../types";
 import { usePolling } from "../lib/usePolling";
 import { useMediaQuery } from "../lib/useMediaQuery";
+import { supportsCellularAudio } from "../lib/deviceTypes";
 import { Button, PageHeader, RefreshButton, ErrorState, ListSkeleton, Tabs, confirmDialog, message } from "../components/ui";
 import { DeviceListPanel, type StatusFilter, type SortDir, type SortKey } from "../components/devices/DeviceListPanel";
 import { DeviceDetailHeader } from "../components/devices/DeviceDetailHeader";
@@ -43,6 +44,7 @@ const EMPTY_ADD: AddDeviceForm = {
   esimTransport: "at",
   atPort: "",
   controlDevice: "",
+  audioDevice: "",
   deviceBackend: "at",
 	 simPin: "",
 };
@@ -57,9 +59,11 @@ export default function DevicesPage() {
   const [listError, setListError] = useState<LoadError | null>(null);
   const [lastOkAt, setLastOkAt] = useState<number | null>(null);
   const [detail, setDetail] = useState<DeviceDetail | null>(null);
+  const detailRequest = useRef(0);
   const [selectedId, setSelectedId] = useState("");
   const [activeTab, setActiveTab] = useState("overview");
   const [editConfig, setEditConfig] = useState<DeviceConfig | null>(null);
+  const configRequest = useRef(0);
   const [configSnapshot, setConfigSnapshot] = useState("");
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -110,12 +114,14 @@ export default function DevicesPage() {
   }, [setSearchParams]);
 
   const loadDetail = useCallback(async (id: string) => {
+    const request = ++detailRequest.current;
     if (!id) {
       setDetail(null);
       return;
     }
     try {
       const res = await api<{ devices?: DeviceDetail[] }>(`/devices/${id}/overview`);
+      if (request !== detailRequest.current) return;
       setDetail((res?.devices || [])[0] || null);
     } catch {
       /* keep stale detail */
@@ -123,6 +129,7 @@ export default function DevicesPage() {
   }, []);
 
   const loadConfig = useCallback(async (id: string) => {
+    const request = ++configRequest.current;
     if (!id) {
       setEditConfig(null);
       setConfigSnapshot("");
@@ -130,11 +137,13 @@ export default function DevicesPage() {
     }
     try {
       const res = await api<{ config?: DeviceConfig }>(`/devices/${id}/config`);
+      if (request !== configRequest.current) return;
       const cfg = res?.config ? (JSON.parse(JSON.stringify(res.config)) as DeviceConfig) : null;
       if (cfg && isQmiControl(cfg.controlDevice)) cfg.deviceBackend = "qmi";
       setEditConfig(cfg);
       setConfigSnapshot(JSON.stringify(cfg));
     } catch {
+      if (request !== configRequest.current) return;
       setEditConfig(null);
       setConfigSnapshot("");
     }
@@ -316,7 +325,7 @@ export default function DevicesPage() {
   const handleReconnectVoWiFi = useCallback(async () => {
     const id = selectedIdRef.current.trim();
     if (!id) return;
-    const ok = await confirmDialog(tf("确定对设备 {id} 发起 VoWiFi 环境的重新连接拨号？这将在后台重新注册 IMS 链路。", { id }), t("重连 VoWiFi"), {
+    const ok = await confirmDialog(tf("确定重新连接设备 {id} 的 VoWiFi？这将在后台重新注册 IMS 链路。", { id }), t("重连 VoWiFi"), {
       confirmText: t("确定重连"),
       cancelText: t("取消"),
       type: "info",
@@ -378,20 +387,21 @@ export default function DevicesPage() {
   }, [navigate]);
   const handleSaveConfig = useCallback(async () => {
     const id = selectedIdRef.current.trim();
-    if (!id || !editConfig) return;
+    if (!id || editConfig?.id !== id) return;
     setSaving(true);
     try {
+      const config = { ...editConfig, audioDevice: supportsCellularAudio(editConfig) ? editConfig.audioDevice?.trim() : "" };
       const res = await api<{ requiresRestart?: boolean; warning?: string }>(`/devices/${id}`, {
         method: "PUT",
-        body: { config: editConfig },
+        body: { config },
       });
       if (res?.warning) message.warning(res.warning);
       else if (res?.requiresRestart) message.warning(t("配置已保存，但部分变更需要重启服务后生效"));
       else message.success(t("配置已保存"));
-      setConfigSnapshot(JSON.stringify(editConfig));
+      if (selectedIdRef.current === id) setConfigSnapshot(JSON.stringify(config));
       await loadDevices(false);
       if (selectedIdRef.current) await loadDetail(selectedIdRef.current);
-      await loadConfig(id);
+      if (selectedIdRef.current === id) await loadConfig(id);
     } catch (e) {
       message.error(apiMessage(e) || t("保存失败"));
     } finally {
@@ -481,6 +491,7 @@ export default function DevicesPage() {
         interface: d.netInterface || "",
         atPort: d.atPort || "",
         controlDevice: d.controlPath || "",
+        audioDevice: "",
         modemImei: d.imei || (sameReader ? savedReader.imei : ""),
         usbPath: d.usbPath || "",
         deviceBackend: backend,
@@ -501,7 +512,8 @@ export default function DevicesPage() {
 		message.warning(t("请选择设备类型"));
 		return;
 	  }
-      const res = await api<{ warning?: string; started?: boolean }>("/devices", { method: "POST", body: { config: addConfig } });
+      const config = { ...addConfig, audioDevice: supportsCellularAudio(addConfig) ? addConfig.audioDevice.trim() : "" };
+      const res = await api<{ warning?: string; started?: boolean }>("/devices", { method: "POST", body: { config } });
       if (res?.warning) message.warning(res.warning);
       else if (res?.started === true) message.success(t("设备已添加并开始接管"));
       else message.success(t("设备配置已添加"));
@@ -687,7 +699,7 @@ export default function DevicesPage() {
         key={detail.id}
         device={detail}
         simOperatorDisplay={simOperator}
-        customPhoneNumber={cardPolicy?.iccid === detail.modem?.iccid ? cardPolicy.customPhoneNumber : ""}
+        customPhoneNumber={iccid && cardPolicy?.iccid === iccid ? cardPolicy.customPhoneNumber : ""}
         trafficSpeedRx={''}
         trafficSpeedTx={''}
         trafficMinuteRx={''}
@@ -796,7 +808,7 @@ export default function DevicesPage() {
                   ) : null}
                   {activeTab === "ussd" ? <DeviceUssdTab deviceId={detail.id} /> : null}
                   {activeTab === "config" ? (
-                    <DeviceConfigTab editConfig={editConfig} deviceStatus={detail} saving={saving} deleting={deleting} onSave={handleSaveConfig} onDelete={handleDeleteDevice} onEditConfig={setEditConfig} />
+                    <DeviceConfigTab editConfig={editConfig?.id === selectedId && detail.id === selectedId ? editConfig : null} deviceStatus={detail} saving={saving} deleting={deleting} onSave={handleSaveConfig} onDelete={handleDeleteDevice} onEditConfig={setEditConfig} />
                   ) : null}
                   {activeTab === "card" ? (
                     <CardPolicyPanel deviceId={detail.id} iccid={detail.modem?.iccid} policy={cardPolicy} deviceOnline={detailOnline} onPolicyChanged={handlePolicyChanged} wifiCallingOnly={isReader} />

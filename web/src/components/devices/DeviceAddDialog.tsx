@@ -4,10 +4,11 @@ import { cx } from "../../lib/utils";
 import { Button, Input, Modal, Select, Spinner, Tag } from "../ui";
 import { isQmiControl } from "./shared";
 import { DiscoveredDeviceRow } from "./DiscoveredDeviceRow";
+import { CellularAudioField } from "./CellularAudioField";
 import type { DiscoveredDevice } from "../../types";
 import type { AddDeviceForm } from "./types";
 import { useI18n } from "../../lib/i18n";
-import { DEVICE_TYPES, deviceTypeImage } from "../../lib/deviceTypes";
+import { DEVICE_TYPES, deviceTypeImage, supportsCellularAudio, validCellularAudioInput } from "../../lib/deviceTypes";
 
 export interface DeviceAddDialogProps {
   open: boolean;
@@ -50,6 +51,7 @@ export function DeviceAddDialog(props: DeviceAddDialogProps) {
   const fixedQmi = isQmiControl(addSelected?.controlPath || addConfig?.controlDevice);
   const isMbim = String(addSelected?.mode || "").toLowerCase() === "mbim";
 	const isReader = addSelected?.hardwareKind === "pcsc" || String(addSelected?.mode || "").toLowerCase() === "pcsc";
+  const showAudio = !!addSelected && !isReader && supportsCellularAudio(addConfig);
 
   useEffect(() => {
     if (fixedQmi && addConfig.deviceBackend !== "qmi") props.onConfigChange({ ...addConfig, deviceBackend: "qmi" });
@@ -79,7 +81,7 @@ export function DeviceAddDialog(props: DeviceAddDialogProps) {
       footer={
         <div className="flex justify-end gap-2">
           <Button onClick={props.onClose}>{t("取消")}</Button>
-          <Button variant="primary" loading={props.addSaving} onClick={props.onSave} className="!border-0" icon={<SaveRegular />}>
+          <Button variant="primary" loading={props.addSaving} disabled={showAudio && !validCellularAudioInput(addConfig.audioDevice)} onClick={props.onSave} className="!border-0" icon={<SaveRegular />}>
             {t("保存")}
           </Button>
         </div>
@@ -174,6 +176,7 @@ export function DeviceAddDialog(props: DeviceAddDialogProps) {
         <Field label={t("控制设备")}>
           <Input value={addConfig.controlDevice} disabled />
         </Field>
+        {showAudio && <CellularAudioField value={addConfig.audioDevice} onChange={(audioDevice) => set({ audioDevice })} />}
 		{isReader ? <Field label="SIM PIN">
 		  <Input type="password" value={addConfig.simPin} onChange={(e) => set({ simPin: e.target.value })} maxLength={8} inputMode="numeric" placeholder={t("仅在 SIM 启用 PIN 时填写")} />
 		</Field> : null}

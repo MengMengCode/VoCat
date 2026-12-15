@@ -124,7 +124,7 @@ export function DeviceAtTab({ deviceId, backendMode, atPort, running }: DeviceAt
           <div className="mt-3 flex items-center justify-end gap-3">
             <div className="flex items-center gap-2 text-sm text-orange-600 dark:text-orange-400">
               <WarningRegular className="text-base" />
-              <span>{t("强制模式允许发送默认被拦截的 AT 指令（如切网、拨号、短信、USSD），误操作可能导致断网或费用扣除。")}</span>
+              <span>{t("强制模式允许发送部分默认被拦截的 AT 指令（如切网、短信、USSD），误操作可能导致断网或费用扣除。")}</span>
             </div>
             <Switch checked={force} onChange={setForce} ariaLabel={t("强制发送 AT 指令")} />
           </div>

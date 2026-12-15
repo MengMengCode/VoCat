@@ -645,10 +645,8 @@ func (orchestrator *Orchestrator) Calls() ([]Call, error) {
 	return controller.Calls(), nil
 }
 
-func (orchestrator *Orchestrator) DialCall(ctx context.Context, number string) (Call, error) {
-	return orchestrator.callAction(ctx, func(controller CallController) (Call, error) {
-		return controller.DialCall(ctx, number)
-	})
+func (orchestrator *Orchestrator) DialCall(context.Context, string) (Call, error) {
+	return Call{}, ErrOutboundVoiceDisabled
 }
 
 func (orchestrator *Orchestrator) AnswerCall(ctx context.Context, id string) (Call, error) {

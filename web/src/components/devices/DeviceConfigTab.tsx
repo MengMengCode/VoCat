@@ -3,10 +3,11 @@ import { SettingsRegular, DeleteRegular, SaveRegular } from "@fluentui/react-ico
 import { Button, Input, Select } from "../ui";
 import { isDeviceOnline, isQmiControl } from "./shared";
 import { CellularIMSConfigCard } from "./CellularIMSConfigCard";
+import { CellularAudioField } from "./CellularAudioField";
 import type { DeviceConfig } from "../../types";
 import type { DeviceDetail } from "./types";
 import { useI18n } from "../../lib/i18n";
-import { DEVICE_TYPES, deviceTypeImage } from "../../lib/deviceTypes";
+import { DEVICE_TYPES, deviceTypeImage, supportsCellularAudio, validCellularAudioInput } from "../../lib/deviceTypes";
 
 export interface DeviceConfigTabProps {
   editConfig: DeviceConfig | null;
@@ -37,6 +38,7 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
   const isMbim = String(editConfig?.deviceBackend || "").toLowerCase() === "mbim";
 	const isReader = editConfig?.deviceType === "usb_sim_reader";
 	const supportsCellularIMS = !isReader && editConfig?.deviceType !== "wifi_410" && editConfig?.deviceType !== "ml307";
+  const showAudio = !!editConfig && supportsCellularAudio(editConfig);
 	const deviceOnline = deviceStatus ? isDeviceOnline(deviceStatus) : false;
 
   useEffect(() => {
@@ -70,7 +72,7 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
           <Button variant="danger" loading={deleting} onClick={onDelete} className="!border-0" icon={<DeleteRegular />}>
             {t("删除设备")}
           </Button>
-          <Button variant="primary" loading={saving} onClick={onSave} className="!border-0" icon={<SaveRegular />}>
+          <Button variant="primary" loading={saving} disabled={!editConfig || (showAudio && !validCellularAudioInput(editConfig.audioDevice))} onClick={onSave} className="!border-0" icon={<SaveRegular />}>
             {t("保存配置")}
           </Button>
         </div>
@@ -117,6 +119,12 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
           <Field label={t("控制设备")}>
             <Input value={controlDevice || ""} disabled placeholder={t("由系统自动探测")} />
           </Field>
+          {showAudio && (
+            <CellularAudioField
+              value={editConfig.audioDevice || ""}
+              onChange={(audioDevice) => onEditConfig({ ...editConfig, audioDevice })}
+            />
+          )}
 		  {isReader ? <Field label="SIM PIN">
 			<Input type="password" value={editConfig.simPin || ""} onChange={(e) => onEditConfig({ ...editConfig, simPin: e.target.value })} maxLength={8} inputMode="numeric" placeholder={t("留空表示不修改；仅在 SIM 启用 PIN 时填写")} />
 		  </Field> : null}

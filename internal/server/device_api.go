@@ -259,6 +259,10 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		config := payload.toStoreDevice()
+		if config.AudioDevice != "" && !callAudioDevice.MatchString(config.AudioDevice) {
+			writeError(w, http.StatusBadRequest, "invalid_audio_device", "expected an ALSA hardware capture input such as plughw:Modem,0")
+			return true
+		}
 		if !isValidModemIMEI(config.ModemIMEI) {
 			writeError(w, http.StatusBadRequest, "invalid_modem_imei", "modem IMEI must be exactly 15 ASCII digits")
 			return true
@@ -560,6 +564,10 @@ func (s *Server) handleDevicePath(
 				return true
 			}
 			next := payload.toStoreDevice()
+			if next.AudioDevice != "" && !callAudioDevice.MatchString(next.AudioDevice) {
+				writeError(w, http.StatusBadRequest, "invalid_audio_device", "expected an ALSA hardware capture input such as plughw:Modem,0")
+				return true
+			}
 			if !isValidModemIMEI(next.ModemIMEI) {
 				writeError(w, http.StatusBadRequest, "invalid_modem_imei", "modem IMEI must be exactly 15 ASCII digits")
 				return true
@@ -777,7 +785,9 @@ func (s *Server) handleDevicePath(
 			return true
 		}
 		return s.handleCalls(w, r, config, physicalID)
-	case "calls/dial", "calls/answer", "calls/hangup":
+	case "calls/dial":
+		return s.handleCallAction(w, r, config, physicalID, "dial")
+	case "calls/answer", "calls/hangup":
 		if !s.requirePhysicalDevice(w, physicalPresent) {
 			return true
 		}
@@ -798,7 +808,7 @@ func native410UnsupportedOperation(tail []string) bool {
 		return false
 	}
 	operation := strings.Join(tail, "/")
-	return tail[0] == "calls" || operation == "actions/reboot" || operation == "cellular-ims"
+	return operation == "actions/reboot" || operation == "cellular-ims"
 }
 
 func (s *Server) handleUSBNetMode(w http.ResponseWriter, r *http.Request, physicalID string) bool {
@@ -1185,7 +1195,11 @@ func (s *Server) handleAT(w http.ResponseWriter, r *http.Request, id string) boo
 	}
 	command := strings.TrimSpace(request.Command)
 	if err := validateATCommand(command, request.Force); err != nil {
-		writeError(w, http.StatusBadRequest, "unsafe_at_command", err.Error())
+		if errors.Is(err, modem.ErrOutboundVoiceDisabled) {
+			writeOutboundVoiceDisabled(w)
+		} else {
+			writeError(w, http.StatusBadRequest, "unsafe_at_command", err.Error())
+		}
 		return true
 	}
 	ctx, cancel := actionRequestContext(r.Context(), request.TimeoutMs)
@@ -1248,6 +1262,12 @@ func validateATCommand(command string, force bool) error {
 	if strings.ContainsAny(command, "\r\n\x00") {
 		return errors.New("AT command must contain exactly one line")
 	}
+	if modem.IsOutboundVoiceDialCommand(command) {
+		return modem.ErrOutboundVoiceDisabled
+	}
+	if modem.IsReservedRecordingCommand(command) {
+		return modem.ErrRecordingCommandReserved
+	}
 	if force {
 		return nil
 	}
@@ -1268,6 +1288,7 @@ func validateATCommand(command string, force bool) error {
 		"+CMGC",
 		"+QCMGS",
 		"+CUSD=",
+		"+CHUP",
 		"D",
 		"A",
 		"H",
