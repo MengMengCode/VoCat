@@ -689,6 +689,27 @@ func (manager *Manager) clientLocked(
 	return client, nil
 }
 
+func (manager *Manager) reopenIfPoisonedLocked(
+	ctx context.Context,
+	state *managedDevice,
+	candidate modem.Candidate,
+	client modem.Client,
+) (modem.Client, bool, error) {
+	poisoned, ok := client.(modem.PoisonedClient)
+	if !ok || !poisoned.Poisoned() || ctx.Err() != nil {
+		return nil, false, nil
+	}
+	_ = client.Close()
+	if state.client == client {
+		state.client = nil
+	}
+	reopened, err := manager.clientLocked(ctx, state, candidate)
+	if err != nil {
+		return nil, true, err
+	}
+	return reopened, true, nil
+}
+
 func (manager *Manager) setResult(
 	id string,
 	state *managedDevice,
@@ -818,10 +839,23 @@ func (manager *Manager) Refresh(ctx context.Context, id string) (Snapshot, error
 		previousSnapshot = &copy
 	}
 	manager.mu.RUnlock()
+	operatorProfile := operatorProfileForState(state, candidate)
 	snapshot, err := manager.readSnapshotWithOperatorProfile(
 		ctx, id, candidate, backend, previousICCID, previousSnapshot, client,
-		operatorProfileForState(state, candidate),
+		operatorProfile,
 	)
+	if err != nil {
+		if reopened, wasPoisoned, reopenErr := manager.reopenIfPoisonedLocked(ctx, state, candidate, client); wasPoisoned {
+			if reopenErr != nil {
+				err = reopenErr
+			} else {
+				snapshot, err = manager.readSnapshotWithOperatorProfile(
+					ctx, id, candidate, backend, previousICCID, previousSnapshot, reopened,
+					operatorProfile,
+				)
+			}
+		}
+	}
 	if err == nil && strings.TrimSpace(snapshot.ICCID) != "" {
 		state.lastICCID = strings.TrimSpace(snapshot.ICCID)
 	}

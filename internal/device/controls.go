@@ -292,12 +292,23 @@ func (manager *Manager) SetFlight(
 		manager.setResult(id, state, nil, err)
 		return result, err
 	}
-	client, err := manager.clientLocked(ctx, state, manager.candidateFor(state))
+	candidate := manager.candidateFor(state)
+	client, err := manager.clientLocked(ctx, state, candidate)
 	if err != nil {
 		manager.setResult(id, state, nil, err)
 		return FlightResult{}, err
 	}
 	previous, err := manager.readOperatingMode(ctx, client)
+	if err != nil {
+		if reopened, wasPoisoned, reopenErr := manager.reopenIfPoisonedLocked(ctx, state, candidate, client); wasPoisoned {
+			if reopenErr != nil {
+				manager.setResult(id, state, nil, reopenErr)
+				return FlightResult{}, reopenErr
+			}
+			client = reopened
+			previous, err = manager.readOperatingMode(ctx, client)
+		}
+	}
 	if err != nil {
 		manager.setResult(id, state, nil, err)
 		return FlightResult{}, err
