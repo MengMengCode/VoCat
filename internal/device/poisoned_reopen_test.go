@@ -155,6 +155,46 @@ func TestRefreshReopensPoisonedATSession(t *testing.T) {
 	}
 }
 
+type rfOffDisconnectClient struct {
+	healthyMockClient
+	poisoned bool
+}
+
+func (c *rfOffDisconnectClient) Execute(ctx context.Context, command string) (modem.Response, error) {
+	if command == "AT+CFUN=4" {
+		c.poisoned = true
+		return modem.Response{Command: command}, modem.ErrSessionClosed
+	}
+	return c.healthyMockClient.Execute(ctx, command)
+}
+
+func (c *rfOffDisconnectClient) Poisoned() bool { return c.poisoned }
+
+func TestRefreshPreservesChangedSIMProtectionFailure(t *testing.T) {
+	const previousICCID = "89000000000000000001"
+	stale := &rfOffDisconnectClient{healthyMockClient: healthyMockClient{
+		mode: 1, iccid: "89000000000000000002",
+	}}
+	// A new session may not be able to read the ICCID yet. A full retry
+	// would skip RF protection and turn the failed CFUN write into success.
+	fresh := &healthyMockClient{mode: 1}
+	opener := &sequenceOpener{clients: []modem.Client{stale, fresh}}
+	manager, id := newSequenceTestManager(t, opener)
+	state, err := manager.lookup(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.lastICCID = previousICCID
+
+	snapshot, err := manager.Refresh(context.Background(), id)
+	if !errors.Is(err, modem.ErrSessionClosed) || !stale.Poisoned() {
+		t.Fatalf("expected session loss while disabling RF, got %v", err)
+	}
+	if opener.opens != 1 || snapshot.ICCID != stale.iccid || state.lastICCID != previousICCID {
+		t.Fatalf("unexpected retry or SIM change: opens=%d snapshot=%q last=%q", opener.opens, snapshot.ICCID, state.lastICCID)
+	}
+}
+
 func TestSetFlightReopensPoisonedATSessionBeforeQuery(t *testing.T) {
 	stale := &poisonOnExecuteClient{
 		poisonAfterError: true,

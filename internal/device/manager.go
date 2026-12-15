@@ -844,7 +844,9 @@ func (manager *Manager) Refresh(ctx context.Context, id string) (Snapshot, error
 		ctx, id, candidate, backend, previousICCID, previousSnapshot, client,
 		operatorProfile,
 	)
-	if err != nil {
+	// Only retry a failed identity probe. Once the modem has responded,
+	// the snapshot may have issued CFUN writes to reset or protect the SIM.
+	if err != nil && !snapshot.Responsive {
 		if reopened, wasPoisoned, reopenErr := manager.reopenIfPoisonedLocked(ctx, state, candidate, client); wasPoisoned {
 			if reopenErr != nil {
 				err = reopenErr
