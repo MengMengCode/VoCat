@@ -2,7 +2,6 @@ package device
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
@@ -45,7 +44,16 @@ var errATHostInterfaceAbsent = errors.New("AT host data interface is absent")
 
 type atBearerConfiguration struct {
 	apn  string
-	auth [sha256.Size]byte
+	auth atBearerAuth
+}
+
+// atBearerAuth is the PDP authentication a retained AT bearer was activated
+// with. It stays in process memory only and is compared field by field, so a
+// later enable can tell whether the bearer must be reconfigured.
+type atBearerAuth struct {
+	method   string
+	username string
+	password string
 }
 
 // atHostDataLink starts a host-side lease on a cellular network interface.
@@ -466,7 +474,7 @@ func (manager *Manager) setATNetwork(
 		return NetworkResult{}, err
 	}
 
-	auth := sha256.Sum256([]byte(authentication + "\x00" + username + "\x00" + password))
+	auth := atBearerAuth{method: authentication, username: username, password: password}
 	// 3GPP forbids reconfiguring an active context, and modems such as the
 	// ZXIC platform auto-activates a default PDN on context 1. Probe the state and
 	// deactivate first so CGDCONT always sees an inactive context. A failed

@@ -198,7 +198,7 @@ func (s *Store) ListFilteredIncomingCalls(ctx context.Context, filter IncomingCa
 		return nil, err
 	}
 	defer rows.Close()
-	calls := make([]IncomingCall, 0, limit)
+	calls := []IncomingCall{}
 	for rows.Next() {
 		var call IncomingCall
 		var at int64
