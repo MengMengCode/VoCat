@@ -70,8 +70,8 @@ importers:
         specifier: ^10.5.4
         version: 10.5.4(postcss@8.5.35)
       playwright-core:
-        specifier: ^1.62.1
-        version: 1.62.1
+        specifier: ^1.66.0
+        version: 1.66.0
       postcss:
         specifier: ^8.5.35
         version: 8.5.35
@@ -827,11 +827,6 @@ packages:
   pirates@4.0.7:
     resolution: {integrity: sha512-TfySrs/5nm8fQJDcBDuUng3VOUKsd7S+zqvbOTiGXHfxX4wK31ard+hoNuvkicM/2YFzlpDgABOevKSsB4G/FA==}
     engines: {node: '>= 6'}
-
-  playwright-core@1.62.1:
-    resolution: {integrity: sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==}
-    engines: {node: '>=20'}
-    hasBin: true
 
   playwright-core@1.66.0:
     resolution: {integrity: sha512-VjAtmvoI0E5oNYeas7l4sVNybr2Q0fW67YLQGdXQgYvG4YV2DivtSDRaKnVuJuRYhqE6lBs/Mbq7B0FELupSjA==}
@@ -1689,8 +1684,6 @@ snapshots:
   picomatch@4.0.5: {}
 
   pirates@4.0.7: {}
-
-  playwright-core@1.62.1: {}
 
   playwright-core@1.66.0: {}
 
