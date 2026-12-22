@@ -101,6 +101,9 @@ func readUintvar(data []byte, index int) (int, int, bool) {
 		}
 		octet := data[index]
 		index++
+		if value >= 1<<24 { // The next shift would overflow a 32-bit int.
+			return 0, index, false
+		}
 		value = (value << 7) | int(octet&0x7f)
 		if octet&0x80 == 0 {
 			return value, index, true

@@ -21,17 +21,21 @@ import (
 )
 
 type Config struct {
-	Random               io.Reader
-	Resolver             *net.Resolver
-	Dialer               *net.Dialer
-	RootCAs              *x509.CertPool
-	ResponderPublicKey   crypto.PublicKey
-	ServerName           string
-	Timeout              time.Duration
-	KeepaliveInterval    time.Duration
-	Installer            ChildSAInstaller
-	IdentityType         uint8
-	APN                  string
+	Random             io.Reader
+	Resolver           *net.Resolver
+	Dialer             *net.Dialer
+	RootCAs            *x509.CertPool
+	ResponderPublicKey crypto.PublicKey
+	ServerName         string
+	Timeout            time.Duration
+	KeepaliveInterval  time.Duration
+	Installer          ChildSAInstaller
+	IdentityType       uint8
+	APN                string
+	// DataAPN marks APN as a packet-data APN (such as the carrier MMS APN)
+	// opened beside the device's IMS tunnel. It needs no P-CSCF, routes any
+	// destination, and must not displace the IMS security association.
+	DataAPN              bool
 	AutoProposalFallback bool
 	// MTUCompatibility opts the SWu tunnel, routes, and IKE fragmentation into
 	// conservative sizes for low-MTU outer paths. Nil disables it.
@@ -301,7 +305,8 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 	if err != nil {
 		return nil, err
 	}
-	if request.Proxy.Mode == vowifi.ProxyModeSOCKS5 {
+	// A data APN needs the user-space installer, which carries ESP in UDP/4500.
+	if request.Proxy.Mode == vowifi.ProxyModeSOCKS5 || provider.config.DataAPN {
 		natDetected = true
 	}
 	if natDetected {
@@ -346,6 +351,9 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 	tsi := dualStackTrafficSelectors(payloadTSi)
 	tsr := dualStackTrafficSelectors(payloadTSr)
 	firstAuthPayloads := buildInitialEAPAuth(idi, requestedIDr, childOfferBody, tsi, tsr, advertiseEAPOnly)
+	if provider.config.DataAPN {
+		firstAuthPayloads = withoutInitialContact(firstAuthPayloads)
+	}
 	authHeader := ikeHeader{
 		InitiatorSPI: initiatorSPI,
 		ResponderSPI: responseHeader.ResponderSPI,
@@ -569,7 +577,9 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 		network.LocalIPv4 != nil,
 		network.LocalIPv6 != nil,
 	)
-	if len(network.PCSCF) == 0 {
+	if provider.config.DataAPN {
+		network.PCSCF = nil
+	} else if len(network.PCSCF) == 0 {
 		return nil, errors.New("ike: responder did not provide a P-CSCF matching an assigned address family")
 	}
 	outboundEncryption, outboundIntegrity, inboundEncryption, inboundIntegrity, err := deriveChildSAKeys(
@@ -580,6 +590,9 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 	}
 	encryptionName, integrityName := espSuiteNames(childSuite)
 	name := tunnelName(request.DeviceID)
+	if provider.config.DataAPN {
+		name = tunnelName(request.DeviceID + "|" + provider.config.APN)
+	}
 	relay := newSessionRelay(
 		transport,
 		ikeSuite,
@@ -611,6 +624,7 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 		InitiatorSelectors: initiatorSelectors,
 		ResponderSelectors: responderSelectors,
 		UDPEncapsulation:   natDetected,
+		DataRoute:          provider.config.DataAPN,
 		ProxyMode:          request.Proxy.Mode,
 		MTUCompatibility:   mtuCompatibility,
 		Relay:              relay,
@@ -712,6 +726,22 @@ func buildInitialEAPAuth(
 		tsr,
 		configurationRequest(),
 	)
+}
+
+// withoutInitialContact drops INITIAL_CONTACT, which tells the ePDG to delete
+// every other security association of this identity (RFC 7296 §2.4), including
+// the live IMS tunnel.
+func withoutInitialContact(payloads []payload) []payload {
+	result := make([]payload, 0, len(payloads))
+	for _, item := range payloads {
+		if item.Type == payloadNotify {
+			if kind, _, err := parseNotify(item); err == nil && kind == notifyInitialContact {
+				continue
+			}
+		}
+		result = append(result, item)
+	}
+	return result
 }
 
 func buildInitialEAPOnlyAuth(

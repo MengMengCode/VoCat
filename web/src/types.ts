@@ -397,6 +397,27 @@ export interface SMSMessage {
   status: string;
   source?: string;
   deliveryState?: string;
+  mms?: MMSContent;
+}
+
+export interface MMSPart {
+  id: number;
+  contentType: string;
+  name: string;
+  text: string;
+  size: number;
+  inline: boolean;
+}
+
+export interface MMSContent {
+  status: "pending" | "ready" | "failed" | "expired";
+  sender: string;
+  subject: string;
+  size: number;
+  reason: string;
+  error: string;
+  expiresAt?: string;
+  parts: MMSPart[];
 }
 
 export interface UpstreamProxy {

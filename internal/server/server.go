@@ -54,6 +54,9 @@ type Options struct {
 	// MCP, when set, mounts the MCP Streamable HTTP endpoint at /mcp behind
 	// bearer-token authentication. nil keeps the endpoint off.
 	MCP *MCPHandlers
+	// OpenMMSTunnel reaches carrier MMSCs over an ePDG. nil limits MMS
+	// retrieval to cellular data.
+	OpenMMSTunnel MMSTunnelOpener
 	// SSO optionally injects a flow service for protocol and browser tests.
 	SSO *sso.Service
 }
@@ -96,6 +99,8 @@ type Server struct {
 	hostStats           *hostStatsSampler
 	publicIPMu          sync.RWMutex
 	publicIPs           map[string]cachedPublicIP
+	openMMSTunnel       MMSTunnelOpener
+	mmsWake             chan struct{}
 	lookupPublicIP      func(context.Context, string) (exportproxy.PublicIPInfo, error)
 	automaticTasks      *automaticTaskScheduler
 	smsSyncMu           sync.Mutex
@@ -180,6 +185,8 @@ func New(options Options) (*Server, error) {
 		netTraffic:          newLiveNetTracker(),
 		hostStats:           newHostStatsSampler(),
 		publicIPs:           make(map[string]cachedPublicIP),
+		openMMSTunnel:       options.OpenMMSTunnel,
+		mmsWake:             make(chan struct{}, 1),
 		smsStorage:          make(map[string]device.SMSStorageUsage),
 		lookupPublicIP:      exportproxy.LookupPublicIP,
 		updateCheck:         update.CheckLatest,

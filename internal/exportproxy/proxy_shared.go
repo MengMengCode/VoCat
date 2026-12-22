@@ -53,3 +53,14 @@ func copyConnection(destination net.Conn, source net.Conn) (int64, error) {
 	}
 	return written, err
 }
+
+// DialInterface opens a TCP connection through a modem's data interface, using
+// the DNS servers its carrier assigned. Carrier-internal hosts such as an MMSC
+// are reachable only this way.
+func DialInterface(ctx context.Context, networkInterface, address string) (net.Conn, error) {
+	if err := platformSupported(); err != nil {
+		return nil, err
+	}
+	dialer := boundDialer(networkInterface)
+	return dialTarget(ctx, address, &dialer, boundResolver(networkInterface))
+}

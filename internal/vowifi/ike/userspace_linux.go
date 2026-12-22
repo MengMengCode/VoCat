@@ -39,6 +39,8 @@ func tunnelInterfaceMTU(config ChildSAConfig) int {
 
 const userspaceTunnelPollInterval = 100 * time.Millisecond
 
+const dataUnreachableMetric = "4096"
+
 const openWrtFirewallEnsureInterval = 10 * time.Second
 
 type linuxUserspaceInstaller struct {
@@ -54,6 +56,7 @@ type linuxUserspaceHandle struct {
 	tun         *os.File
 	tunFD       int
 	relay       NATTPacketRelay
+	flows       *dataFlows // nil unless the tunnel carries a data APN
 
 	runContext context.Context
 	cancel     context.CancelFunc
@@ -101,7 +104,7 @@ func (installer linuxUserspaceInstaller) Install(
 	if !config.UDPEncapsulation {
 		return nil, errors.New("ike: user-space ESP relay requires negotiated UDP encapsulation")
 	}
-	if len(config.PCSCF) == 0 {
+	if len(config.PCSCF) == 0 && !config.DataRoute {
 		return nil, errors.New("ike: user-space ESP requires at least one negotiated P-CSCF address")
 	}
 	if err := validateUserspaceRoutes(config); err != nil {
@@ -135,6 +138,9 @@ func (installer linuxUserspaceInstaller) Install(
 		runContext: runContext,
 		cancel:     cancel,
 		failures:   make(chan error, 1),
+	}
+	if config.DataRoute {
+		handle.flows = newDataFlows()
 	}
 	if err := handle.configure(ctx); err != nil {
 		cancel()
@@ -213,7 +219,7 @@ func validateUserspaceRoutes(config ChildSAConfig) error {
 			matchingFamily = true
 		}
 	}
-	if !matchingFamily {
+	if !matchingFamily && !config.DataRoute {
 		return errors.New("ike: no P-CSCF address matches an assigned inner address family")
 	}
 	return nil
@@ -451,7 +457,7 @@ func (handle *linuxUserspaceHandle) configureFamily(
 	table uint32,
 	priority uint32,
 ) error {
-	if len(pcscf) == 0 {
+	if len(pcscf) == 0 && !handle.config.DataRoute {
 		return nil
 	}
 	tableValue := strconv.FormatUint(uint64(table), 10)
@@ -482,23 +488,28 @@ func (handle *linuxUserspaceHandle) configureFamily(
 		"lookup", tableValue,
 	)
 
-	unreachableArguments := []string{
-		family, "route", "add",
-		"table", tableValue,
-		"unreachable", "default",
+	unreachable := []string{"table", tableValue, "unreachable", "default"}
+	if handle.config.DataRoute {
+		// Leave room for the tunnel's own, more preferred default route.
+		unreachable = append(unreachable, "metric", dataUnreachableMetric)
 	}
+	unreachableArguments := append([]string{family, "route", "add"}, unreachable...)
 	if err := handle.run(ctx, "install fail-closed route", unreachableArguments...); err != nil {
 		return err
 	}
 	handle.recordCleanup(
 		"remove fail-closed route",
-		family, "route", "delete",
-		"table", tableValue,
-		"unreachable", "default",
+		append([]string{family, "route", "delete"}, unreachable...)...,
 	)
 
+	destinations := make([]string, 0, len(pcscf)+1)
 	for _, address := range pcscf {
-		hostPrefix := fmt.Sprintf("%s/%d", address.String(), bits)
+		destinations = append(destinations, fmt.Sprintf("%s/%d", address.String(), bits))
+	}
+	if handle.config.DataRoute {
+		destinations = []string{"default"}
+	}
+	for _, hostPrefix := range destinations {
 		routeArguments := []string{
 			family, "route", "add",
 			"table", tableValue,
@@ -689,6 +700,7 @@ func (handle *linuxUserspaceHandle) copyTUNToRelay() {
 		if !userspaceOutboundPacketAllowed(buffer[:count], handle.config) {
 			continue
 		}
+		handle.flows.recordOutbound(buffer[:count])
 		protected, err := handle.tunnel.seal(buffer[:count])
 		if err != nil {
 			// Traffic-selector rejection drops this packet while the session
@@ -737,7 +749,7 @@ func (handle *linuxUserspaceHandle) copyRelayToTUN() {
 			// without allowing a forged datagram to tear down the CHILD_SA.
 			continue
 		}
-		if cleartext == nil {
+		if cleartext == nil || !handle.flows.allowInbound(cleartext) {
 			continue
 		}
 		if err := writeTUNPacket(handle.runContext, handle.tunFD, cleartext); err != nil {

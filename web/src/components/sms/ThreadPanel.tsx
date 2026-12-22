@@ -11,6 +11,7 @@ import {
   type SmsEncodingInfo,
   type SmsThread,
 } from "./smsText";
+import { MmsContent } from "./MmsContent";
 import { SUBSCRIPTION_ACCENTS, type ThreadHeaderMeta } from "./smsSubscription";
 import { tf, useI18n } from "../../lib/i18n";
 
@@ -189,7 +190,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
   onPointerCancel={onMsgPointerEnd}
 >
 <div className={cx("mb-1 flex items-center gap-2", outbound && "justify-end")}>
-  {!outbound ? <span className="text-xs font-bold text-gray-700 dark:text-gray-200">{m.sender}</span> : null}
+  {!outbound ? <span className="text-xs font-bold text-gray-700 dark:text-gray-200">{m.mms?.sender || m.sender}</span> : null}
   {isDesktop && outbound && hasDevice ? (
     <DeleteMsgButton loading={deletingMessageId === m.id} id={m.id} canHover={canHover} onDelete={() => onDeleteMessage(m)} />
   ) : null}
@@ -224,7 +225,9 @@ export function ThreadPanel(props: ThreadPanelProps) {
       {t("短信解析失败")}：{m.decodeError}
     </div>
   ) : null}
-  {messageBody(m) || (
+  {m.mms ? (
+    <MmsContent smsId={m.id} mms={m.mms} />
+  ) : messageBody(m) || (
     <span className="text-gray-400">{t("短信正文为空")}</span>
   )}
 </div>

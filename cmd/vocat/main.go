@@ -651,6 +651,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		UpdateToken:         strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
 		HTTPS:               httpsManager,
 		MCP:                 mcpHandlers,
+		OpenMMSTunnel:       mmsTunnelOpener(database, vowifiManager, logger),
 	})
 	if err != nil {
 		return err
@@ -672,6 +673,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	go handler.StartLogRetentionLoop(pollContext, time.Minute)
 	go handler.StartSMSOtpRetentionLoop(pollContext, time.Minute)
 	handler.StartSSOCleanup(pollContext)
+	go handler.StartMMSLoop(pollContext)
 	go handler.StartSMSSyncLoop(pollContext, 15*time.Second)
 	handler.StartCellularDataReconciler(pollContext)
 	handler.StartTelegramBot(pollContext)
@@ -1386,6 +1388,51 @@ func newVoWiFiOrchestrator(
 		return nil, fmt.Errorf("device %q VoWiFi orchestrator: %w", deviceConfig.ID, err)
 	}
 	return orchestrator, nil
+}
+
+// mmsTunnelOpener signs a VoWiFi device's SIM in to the carrier's MMS APN over
+// the same ePDG and upstream proxy as its IMS tunnel, which stays up.
+func mmsTunnelOpener(database *store.Store, manager *vowifiruntime.Manager, logger *slog.Logger) server.MMSTunnelOpener {
+	return func(ctx context.Context, deviceID, apn string) (server.MMSTunnel, error) {
+		provider, err := ike.NewProvider(ike.Config{
+			APN: apn, DataAPN: true, AutoProposalFallback: true,
+			Logger: logger.With("category", "vowifi", "device_id", deviceID, "apn", apn),
+			MTUCompatibility: func(ctx context.Context) bool {
+				return vowifisettings.MTUCompatibility(ctx, database)
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		var tunnel *ike.Session
+		// The SIM lock is held only for sign-in, not for the download.
+		err = manager.WithSIM(ctx, deviceID, func(identity vowifi.SIMIdentity, aka vowifi.AKAProvider) error {
+			epdg, err := vowifi.DeriveEPDG(identity)
+			if err != nil {
+				return err
+			}
+			route, err := (integration.ProxyResolver{Store: database}).Resolve(ctx, vowifi.ProxyRequest{
+				DeviceID: deviceID, ICCID: strings.TrimSpace(identity.ICCID),
+				HomeMCC: strings.TrimSpace(identity.HomeMCC), HomeMNC: strings.TrimSpace(identity.HomeMNC),
+				CountryCode: strings.ToUpper(strings.TrimSpace(identity.HomeCountryCode)),
+			})
+			if err != nil {
+				return err
+			}
+			session, err := provider.Start(ctx, vowifi.TunnelRequest{
+				DeviceID: deviceID, Identity: identity, EPDG: epdg, Proxy: route, AKA: aka,
+			})
+			if err != nil {
+				return err
+			}
+			tunnel = session.(*ike.Session)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return tunnel, nil
+	}
 }
 
 func provisionDiscoveredDevices(

@@ -147,6 +147,14 @@ func (s *Server) routeSMSAPI(w http.ResponseWriter, r *http.Request, cleanPath s
 			s.handleSMSMessage(w, r, segments[2])
 			return true
 		}
+		if len(segments) == 4 && segments[0] == "sms" && segments[1] == "messages" && segments[3] == "mms" {
+			s.handleMMSDownload(w, r, segments[2])
+			return true
+		}
+		if len(segments) == 4 && segments[0] == "sms" && segments[1] == "mms" && segments[2] == "parts" {
+			s.handleMMSPart(w, r, segments[3])
+			return true
+		}
 		return false
 	}
 	return true
@@ -229,6 +237,10 @@ func (s *Server) handleSMSThread(w http.ResponseWriter, r *http.Request) {
 		result := make([]map[string]any, 0, len(messages))
 		for _, message := range messages {
 			result = append(result, storedSMSResponse(message))
+		}
+		if err := s.attachMMS(r.Context(), messages, result); err != nil {
+			s.writeStoreError(w, err)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"data": result})
 	case http.MethodDelete:
@@ -864,6 +876,10 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 			if timestampCorrection != nil {
 				metadata["service_center_timestamp"] = serviceCenterTimestamp.UTC()
 				metadata["service_center_timestamp_correction"] = timestampCorrection
+			}
+			if message.Encoding == device.SMSEncodingWAPPush {
+				// The body keeps only the subject; an MMS download needs the rest.
+				metadata["raw_user_data"] = message.RawUserData
 			}
 			if message.Concat != nil && message.Concat.Total > 1 && modemRecordID != "" {
 				metadata["modem_record_id"] = modemRecordID

@@ -79,6 +79,10 @@ export function deleteMessage(id: number): Promise<{ threadEmpty?: boolean }> {
   return api<{ threadEmpty?: boolean }>(`/sms/messages/${id}`, { method: "DELETE" });
 }
 
+export function requestMms(id: number): Promise<{ queued: boolean }> {
+  return api<{ queued: boolean }>(`/sms/messages/${id}/mms`, { method: "POST" });
+}
+
 export interface DeleteThreadQuery {
   peer: string;
   deviceId?: string;

@@ -671,6 +671,34 @@ func migrationStatements(version int) []string {
 			`CREATE INDEX incoming_calls_expiry ON incoming_calls(received_at)`,
 			`CREATE INDEX incoming_calls_queue ON incoming_calls(id) WHERE transcription_status='pending'`,
 		}
+	case 34:
+		return []string{
+			`CREATE TABLE IF NOT EXISTS mms_messages (
+				sms_id INTEGER PRIMARY KEY REFERENCES sms_messages(id) ON DELETE CASCADE,
+				status TEXT NOT NULL CHECK (status IN ('pending','ready','failed','expired')),
+				content_location TEXT NOT NULL,
+				transaction_id TEXT NOT NULL DEFAULT '',
+				sender TEXT NOT NULL DEFAULT '',
+				subject TEXT NOT NULL DEFAULT '',
+				size INTEGER NOT NULL DEFAULT 0,
+				expires_at INTEGER NOT NULL DEFAULT 0,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				next_attempt_at INTEGER NOT NULL DEFAULT 0,
+				requested INTEGER NOT NULL DEFAULT 0 CHECK (requested IN (0,1)),
+				reason TEXT NOT NULL DEFAULT '',
+				error TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX IF NOT EXISTS mms_messages_queue ON mms_messages(next_attempt_at) WHERE status='pending'`,
+			`CREATE TABLE IF NOT EXISTS mms_parts (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				sms_id INTEGER NOT NULL REFERENCES mms_messages(sms_id) ON DELETE CASCADE,
+				content_type TEXT NOT NULL,
+				name TEXT NOT NULL DEFAULT '',
+				text TEXT NOT NULL DEFAULT '',
+				data BLOB NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS mms_parts_message ON mms_parts(sms_id, id)`,
+		}
 	default:
 		return nil
 	}

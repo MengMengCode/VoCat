@@ -57,6 +57,7 @@ func (reader constantReader) Read(destination []byte) (int, error) {
 }
 
 type firstAuthCaptureTransport struct {
+	dataAPN         string
 	t               *testing.T
 	wantEAPOnly     bool
 	wantGroup       uint16
@@ -282,6 +283,13 @@ func (transport *firstAuthCaptureTransport) answerIKEInit(packet []byte) ([]byte
 	}.marshal(responseBody), nil
 }
 
+func (transport *firstAuthCaptureTransport) expectedAPN() string {
+	if transport.dataAPN != "" {
+		return transport.dataAPN
+	}
+	return "ims"
+}
+
 func (transport *firstAuthCaptureTransport) observeFirstAuth(packet []byte) error {
 	header, payloads, err := decryptPayloads(
 		packet,
@@ -299,10 +307,10 @@ func (transport *firstAuthCaptureTransport) observeFirstAuth(packet []byte) erro
 	if err != nil {
 		transport.t.Fatal(err)
 	}
-	if idr.Body[0] != 2 || string(idr.Body[4:]) != "ims" {
+	if idr.Body[0] != 2 || string(idr.Body[4:]) != transport.expectedAPN() {
 		transport.t.Fatalf("requested IDr = type %d value %q", idr.Body[0], idr.Body[4:])
 	}
-	foundEAPOnly := false
+	foundEAPOnly, foundInitialContact := false, false
 	for _, item := range payloadsOfType(payloads, payloadNotify) {
 		kind, data, err := parseNotify(item)
 		if err != nil {
@@ -311,6 +319,10 @@ func (transport *firstAuthCaptureTransport) observeFirstAuth(packet []byte) erro
 		if kind == notifyEAPOnlyAuth && len(data) == 0 {
 			foundEAPOnly = true
 		}
+		foundInitialContact = foundInitialContact || kind == notifyInitialContact
+	}
+	if dataAPN := transport.dataAPN != ""; foundInitialContact == dataAPN {
+		transport.t.Fatalf("first IKE_AUTH INITIAL_CONTACT present=%v with data APN=%v", foundInitialContact, dataAPN)
 	}
 	if foundEAPOnly != transport.wantEAPOnly {
 		transport.t.Fatalf("first IKE_AUTH EAP_ONLY_AUTHENTICATION present=%v, want %v", foundEAPOnly, transport.wantEAPOnly)
@@ -471,3 +483,28 @@ func TestProviderBoundsRepeatedIKEInitCookieChallenges(t *testing.T) {
 
 var _ io.Reader = constantReader{}
 var _ datagramTransport = (*firstAuthCaptureTransport)(nil)
+
+// A second sign-in that announced INITIAL_CONTACT would make the ePDG delete
+// the live IMS tunnel of the same SIM.
+func TestProviderDataAPNKeepsOtherTunnelsAndUsesUDPEncapsulation(t *testing.T) {
+	capture := &firstAuthCaptureTransport{t: t, wantEAPOnly: true, dataAPN: "fast.t-mobile.com"}
+	provider, err := NewProvider(Config{
+		Random: constantReader{value: 0x42}, Timeout: time.Second, Installer: unusedInstaller{},
+		APN: capture.dataAPN, DataAPN: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.transportFactory = func(context.Context, transportConfig, vowifi.ProxyRoute, string) (datagramTransport, error) {
+		return capture, nil
+	}
+	_, err = provider.Start(context.Background(), vowifi.TunnelRequest{
+		DeviceID: "reader-1",
+		Identity: vowifi.SIMIdentity{ICCID: "8944100000000000000", IMSI: "234150123456789", HomeMCC: "234", HomeMNC: "15"},
+		EPDG:     "epdg.epc.mnc015.mcc234.pub.3gppnetwork.org",
+		AKA:      &testAKAProvider{},
+	})
+	if !errors.Is(err, errFirstAuthObserved) || !capture.floated {
+		t.Fatalf("Start() error = %v, floated = %v", err, capture.floated)
+	}
+}

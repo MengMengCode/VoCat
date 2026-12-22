@@ -1,8 +1,8 @@
 // Package smsdecode extracts a human-readable preview from binary SMS
 // payloads. The important case is a WAP Push carrying an MMS
-// m-notification-ind: VoCat cannot retrieve the multimedia body from the
-// operator MMSC, but the notification subject is already in the SMS and is
-// what phones show in the inbox.
+// m-notification-ind: the notification subject is already in the SMS and is
+// what phones show in the inbox. The multimedia body stays on the operator
+// MMSC; ParseMMSNotification and ParseMMSMessage support retrieving it.
 package smsdecode
 
 import (

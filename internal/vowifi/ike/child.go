@@ -273,9 +273,12 @@ type ChildSAConfig struct {
 	InitiatorSelectors []trafficSelector
 	ResponderSelectors []trafficSelector
 	UDPEncapsulation   bool
-	ProxyMode          vowifi.ProxyMode
-	MTUCompatibility   bool
-	Relay              NATTPacketRelay
+	// DataRoute sends every destination through the tunnel instead of only the
+	// P-CSCF, and admits only replies to traffic this host started.
+	DataRoute        bool
+	ProxyMode        vowifi.ProxyMode
+	MTUCompatibility bool
+	Relay            NATTPacketRelay
 	// Logger receives non-fatal dataplane diagnostics; nil uses slog.Default.
 	Logger *slog.Logger
 }
