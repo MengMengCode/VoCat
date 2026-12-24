@@ -653,6 +653,27 @@ func (s *Store) DeleteSMSMessage(ctx context.Context, id int64) error {
 	return requireAffected(result)
 }
 
+// DeletePendingConcatSMS removes the pending-id rows ("concat:cellular_at:pending:<slot>:...")
+// of the same multipart SMS as completeID ("concat:cellular_at:<slot>:..."): segments that
+// were saved before their first segment arrived.
+func (s *Store) DeletePendingConcatSMS(ctx context.Context, deviceID, completeID string) (int64, error) {
+	rest, ok := strings.CutPrefix(completeID, ConcatMessageIDPrefix+"cellular_at:")
+	_, suffix, found := strings.Cut(rest, ":")
+	if !ok || !found || strings.HasPrefix(rest, "pending:") {
+		return 0, nil
+	}
+	suffix = ":" + suffix
+	result, err := s.db.ExecContext(ctx, `
+		DELETE FROM sms_messages
+		WHERE device_id = ? AND message_id LIKE 'concat:cellular_at:pending:%'
+			AND substr(message_id, length(message_id) - length(?) + 1) = ?`,
+		deviceID, suffix, suffix)
+	if err != nil {
+		return 0, fmt.Errorf("delete pending multipart SMS: %w", err)
+	}
+	return result.RowsAffected()
+}
+
 func (s *Store) DeleteSMSThread(
 	ctx context.Context,
 	deviceID string,

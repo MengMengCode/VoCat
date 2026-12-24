@@ -912,6 +912,14 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 					concatSafeToClear[messageID] = concatSafeToClear[messageID] && safeToClear && store.SMSDecodeError(saveResult.Message.Extra) == ""
 					concatSlots[messageID] = appendModemSMSSlot(concatSlots[messageID], message)
 					concatComplete[messageID] = store.ConcatSMSReadyToNotify(saveResult.Message.MessageID, saveResult.Message.Extra)
+					if concatComplete[messageID] {
+						// A segment seen in an earlier scan without its first segment was
+						// saved under a pending id; that partial copy is now redundant.
+						if _, err := s.store.DeletePendingConcatSMS(ctx, config.ID, saveResult.Message.MessageID); err != nil {
+							s.logger.Warn("delete superseded pending multipart SMS failed", "category", "sms",
+								"device_id", config.ID, "error", err)
+						}
+					}
 					// Kept across merges and rescans; unlike SCTS never missing or skewed.
 					concatFirstSeen[messageID] = saveResult.Message.CreatedAt
 				} else if safeToClear {
@@ -1118,11 +1126,17 @@ func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
 			continue
 		}
 		source := ""
-		for _, firstSlot := range firstSlots[modemSMSConcatKey(message, peer)] {
+		slots := firstSlots[modemSMSConcatKey(message, peer)]
+		for _, firstSlot := range slots {
 			if firstSlot > message.Index {
 				break
 			}
 			source = fmt.Sprintf("cellular_at:%d", firstSlot)
+		}
+		if source == "" && len(slots) > 0 {
+			// A later segment can sit below its first segment (out-of-order arrival
+			// into a freed slot); it still belongs to that message.
+			source = fmt.Sprintf("cellular_at:%d", slots[0])
 		}
 		if source == "" {
 			source = fmt.Sprintf("cellular_at:pending:%d", message.Index)

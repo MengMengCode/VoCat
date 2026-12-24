@@ -979,6 +979,27 @@ func TestSyncModemSMSKeepsIncompleteMultipartSegmentsUntilMerged(t *testing.T) {
 	}
 }
 
+func TestSyncModemSMSMergesSegmentStoredBelowItsFirstSegment(t *testing.T) {
+	// Segment 2 arrives first and takes the lower slot; segment 1 lands above it
+	// in the next arrival-triggered scan.
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "part two", &receivedAt))
+	if deleted := fixture.scan(); len(deleted) != 0 {
+		t.Fatalf("first scan deleted %v, want the lone segment kept", deleted)
+	}
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(1, 1, "part one ", &receivedAt))
+	fixture.controller.mu.Unlock()
+	if deleted := fixture.scan(); strings.Join(deleted, ",") != "SM:0,SM:1" {
+		t.Fatalf("second scan deleted %v", deleted)
+	}
+	stored := fixture.stored()
+	if len(stored) != 1 || stored[0].Body != "part one part two" ||
+		!store.ConcatSMSReadyToNotify(stored[0].MessageID, stored[0].Extra) {
+		t.Fatalf("stored messages = %#v", stored)
+	}
+}
+
 func TestSyncModemSMSClearsStaleIncompleteMultipart(t *testing.T) {
 	// The carrier lost segment 2 and segment 1's SCTS failed to decode. VoCat
 	// first stored the group longer ago than the default hold limit.
