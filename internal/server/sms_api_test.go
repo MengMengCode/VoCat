@@ -1000,6 +1000,26 @@ func TestSyncModemSMSMergesSegmentStoredBelowItsFirstSegment(t *testing.T) {
 	}
 }
 
+func TestSyncModemSMSKeepsReadStateOfSupersededPendingSegment(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "part two", &receivedAt))
+	fixture.scan()
+	pending := fixture.stored()
+	if len(pending) != 1 {
+		t.Fatalf("stored messages = %#v, want the pending segment", pending)
+	}
+	if err := fixture.database.MarkSMSMessagesRead(fixture.ctx, []int64{pending[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(1, 1, "part one ", &receivedAt))
+	fixture.controller.mu.Unlock()
+	fixture.scan()
+	if stored := fixture.stored(); len(stored) != 1 || !stored[0].Read {
+		t.Fatalf("stored messages = %#v, want one read row", stored)
+	}
+}
+
 func TestSyncModemSMSMergesSegmentBelowFirstSegmentWithoutAutoClear(t *testing.T) {
 	receivedAt := time.Unix(1_700_000_000, 0).UTC()
 	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "part two", &receivedAt))

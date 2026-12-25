@@ -658,7 +658,7 @@ func (s *Store) DeleteSMSMessage(ctx context.Context, id int64) error {
 // ("concat:cellular_at:<slot>:..."): segments stored before their first segment arrived and
 // since merged into saved. Pending rows of another message that reused the reference keep
 // records saved does not hold, so they stay. saved keeps the earliest creation time, which it
-// returns.
+// returns, and is read if any superseded row was.
 func (s *Store) SupersedePendingConcatSMS(ctx context.Context, saved SMSMessage) (time.Time, error) {
 	rest, ok := strings.CutPrefix(saved.MessageID, ConcatMessageIDPrefix+"cellular_at:")
 	_, suffix, found := strings.Cut(rest, ":")
@@ -676,7 +676,7 @@ func (s *Store) SupersedePendingConcatSMS(ctx context.Context, saved SMSMessage)
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, extra_json, created_at FROM sms_messages
+		SELECT id, extra_json, created_at, is_read FROM sms_messages
 		WHERE device_id = ? AND message_id LIKE 'concat:cellular_at:pending:%'
 			AND substr(message_id, length(message_id) - length(?) + 1) = ?`,
 		saved.DeviceID, suffix, suffix)
@@ -684,11 +684,13 @@ func (s *Store) SupersedePendingConcatSMS(ctx context.Context, saved SMSMessage)
 		return saved.CreatedAt, fmt.Errorf("list pending multipart SMS: %w", err)
 	}
 	firstSeen := saved.CreatedAt
+	read := false
 	var stale []int64
 	for rows.Next() {
 		var id, createdAt int64
 		var extra string
-		if err := rows.Scan(&id, &extra, &createdAt); err != nil {
+		var isRead bool
+		if err := rows.Scan(&id, &extra, &createdAt, &isRead); err != nil {
 			rows.Close()
 			return saved.CreatedAt, fmt.Errorf("read pending multipart SMS: %w", err)
 		}
@@ -701,6 +703,7 @@ func (s *Store) SupersedePendingConcatSMS(ctx context.Context, saved SMSMessage)
 			continue
 		}
 		stale = append(stale, id)
+		read = read || isRead
 		if created := time.Unix(createdAt, 0).UTC(); created.Before(firstSeen) {
 			firstSeen = created
 		}
@@ -718,6 +721,11 @@ func (s *Store) SupersedePendingConcatSMS(ctx context.Context, saved SMSMessage)
 		if _, err := tx.ExecContext(ctx, `UPDATE sms_messages SET created_at = ? WHERE id = ?`,
 			firstSeen.Unix(), saved.ID); err != nil {
 			return saved.CreatedAt, fmt.Errorf("keep multipart SMS first-seen time: %w", err)
+		}
+	}
+	if read && !saved.Read {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_messages SET is_read = 1 WHERE id = ?`, saved.ID); err != nil {
+			return saved.CreatedAt, fmt.Errorf("keep multipart SMS read state: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
