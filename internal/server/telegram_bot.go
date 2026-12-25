@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,7 +20,6 @@ import (
 	"vocat/internal/modem"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
-	vowifiruntime "vocat/internal/vowifi/runtime"
 )
 
 const (
@@ -791,72 +789,16 @@ func (bot *telegramBot) sendHelp(ctx context.Context, config telegramRuntimeConf
 }
 
 func (bot *telegramBot) sendDeviceStatus(ctx context.Context, config telegramRuntimeConfig, chatID int64, onlyID string) {
-	configs, err := bot.server.store.ListDevices(ctx)
+	text, found, err := bot.server.botDeviceStatusText(ctx, nil, onlyID)
 	if err != nil {
 		bot.sendText(ctx, config, chatID, "读取设备失败："+err.Error(), nil)
 		return
 	}
-	var blocks []string
-	for _, stored := range configs {
-		if onlyID != "" && stored.ID != onlyID {
-			continue
-		}
-		entry, _, present := bot.server.physicalForConfig(stored)
-		lines := []string{fmt.Sprintf("📡 %s (%s)", firstNonEmpty(stored.Name, stored.ID), stored.ID)}
-		var wfcState *vowifi.State
-		if bot.server.vowifi != nil {
-			if state, stateErr := bot.server.vowifi.State(stored.ID); stateErr == nil {
-				wfcState = &state
-			}
-		}
-		if !present {
-			lines = append(lines, "设备：离线")
-		} else {
-			lines = append(lines, "设备：在线 · "+strings.ToUpper(firstNonEmpty(stored.DeviceBackend, "AT")))
-			if snapshot := entry.Snapshot; snapshot != nil {
-				customNumber := ""
-				associationNumber := ""
-				if snapshot.ICCID != "" {
-					if policy, policyErr := bot.server.store.CardPolicy(ctx, snapshot.ICCID); policyErr == nil {
-						customNumber = policy.CustomPhoneNumber
-					}
-					if association, associationErr := bot.server.store.PhoneAssociation(ctx, snapshot.ICCID); associationErr == nil {
-						associationNumber = association.Number
-					}
-				}
-				lines = append(lines,
-					"SIM："+map[bool]string{true: "Ready", false: firstNonEmpty(snapshot.SIMStatus, "未就绪")}[snapshot.SIMReady],
-					"IMEI："+firstNonEmpty(snapshot.IMEI, stored.ModemIMEI, "--"),
-					"ICCID："+firstNonEmpty(snapshot.ICCID, "--"),
-					"IMSI："+firstNonEmpty(snapshot.IMSI, "--"),
-					"号码："+resolveTelegramPhoneNumber(customNumber, associationNumber, wfcState, snapshot),
-					"原运营商："+telegramSnapshotHomeCarrier(snapshot),
-					"当前网络："+telegramCurrentNetwork(snapshot),
-					"蜂窝模式："+map[bool]string{true: "飞行模式", false: "开启"}[snapshot.FlightMode],
-				)
-				if module := telegramModuleLine(snapshot); module != "" {
-					lines = append(lines, module)
-				}
-				if signal := telegramSignalLine(snapshot); signal != "" {
-					lines = append(lines, signal)
-				}
-			}
-		}
-		if wfcState != nil {
-			lines = append(lines,
-				fmt.Sprintf("VoWiFi：%s · Tunnel=%t IMS=%t SMS=%t", firstNonEmpty(string(wfcState.Phase), "idle"), wfcState.TunnelReady, wfcState.IMSReady, wfcState.SMSReady),
-			)
-			if wfcState.LastError != "" {
-				lines = append(lines, "最后错误："+wfcState.LastError)
-			}
-		}
-		blocks = append(blocks, strings.Join(lines, "\n"))
-	}
-	if len(blocks) == 0 {
+	if !found {
 		bot.sendText(ctx, config, chatID, "未找到设备 "+onlyID, nil)
 		return
 	}
-	bot.sendMenuText(ctx, config, chatID, strings.Join(blocks, "\n\n"), bot.homeKeyboard())
+	bot.sendMenuText(ctx, config, chatID, text, bot.homeKeyboard())
 }
 
 func resolveTelegramPhoneNumber(customNumber, associationNumber string, state *vowifi.State, snapshot *device.Snapshot) string {
@@ -1082,32 +1024,13 @@ func (bot *telegramBot) sendESIMProfiles(ctx context.Context, config telegramRun
 }
 
 func (bot *telegramBot) confirmESIMSwitch(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, iccid string) {
-	_, _, physicalID, err := bot.device(deviceID)
-	if err != nil {
+	if _, _, _, err := bot.device(deviceID); err != nil {
 		bot.sendText(ctx, config, chatID, "无法切换："+err.Error(), nil)
 		return
 	}
-	readContext, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	inventory, err := bot.server.devices.ESIMInventory(readContext, physicalID)
+	target, targetAID, err := bot.server.botFindESIMProfile(ctx, deviceID, iccid)
 	if err != nil {
-		bot.sendText(ctx, config, chatID, "无法读取 Profile："+err.Error(), nil)
-		return
-	}
-	var target *device.EsimProfile
-	var targetAID string
-	for groupIndex := range inventory {
-		for profileIndex := range inventory[groupIndex].Info.Profiles {
-			profile := &inventory[groupIndex].Info.Profiles[profileIndex]
-			if profile.ICCID == iccid {
-				target = profile
-				targetAID = inventory[groupIndex].Info.AID
-				break
-			}
-		}
-	}
-	if target == nil {
-		bot.sendText(ctx, config, chatID, "目标 ICCID 不在该设备已安装 Profile 中。", nil)
+		bot.sendText(ctx, config, chatID, err.Error()+"。", nil)
 		return
 	}
 	if target.State == 1 {
@@ -1118,8 +1041,7 @@ func (bot *telegramBot) confirmESIMSwitch(ctx context.Context, config telegramRu
 		Kind: "esim_switch", DeviceID: deviceID, ChatID: chatID, AdminID: adminID,
 		CreatedAt: time.Now(), TargetAID: targetAID, TargetICCID: target.ICCID,
 	}
-	name := firstNonEmpty(target.Nickname, target.Name, target.ServiceProvider, "未命名")
-	bot.askConfirmation(ctx, config, action, fmt.Sprintf("确认将设备 %s 切换到：\n%s\nICCID %s？\n\nBot 只会执行 EnableProfile，不会下载或删除 Profile。", deviceID, name, target.ICCID))
+	bot.askConfirmation(ctx, config, action, fmt.Sprintf("确认将设备 %s 切换到：\n%s\nICCID %s？\n\nBot 只会执行 EnableProfile，不会下载或删除 Profile。", deviceID, botESIMProfileName(target), target.ICCID))
 }
 
 func (bot *telegramBot) confirmSMS(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, phone, text string) {
@@ -1301,64 +1223,11 @@ func (bot *telegramBot) takePending(token string, chatID, adminID int64) (telegr
 }
 
 func (bot *telegramBot) executeSMS(ctx context.Context, action telegramPendingAction) (string, error) {
-	payload, _ := json.Marshal(map[string]string{
-		"device_id": action.DeviceID,
-		"phone":     action.Argument,
-		"message":   action.Text,
-	})
-	request := httptest.NewRequest(http.MethodPost, "/api/sms/send", bytes.NewReader(payload)).WithContext(ctx)
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	bot.server.handleSMSSend(recorder, request)
-	var response struct {
-		Data  map[string]any `json:"data"`
-		Error *apiError      `json:"error"`
-	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-		return "", fmt.Errorf("decode SMS result: %w", err)
-	}
-	if recorder.Code >= http.StatusBadRequest || response.Error != nil {
-		if response.Error != nil {
-			return "", errors.New(response.Error.Message)
-		}
-		return "", fmt.Errorf("SMS submission returned HTTP %d", recorder.Code)
-	}
-	return fmt.Sprintf("短信已提交。\n通道：%v\n结果：%v\n送达确认：%v", response.Data["transport"], response.Data["outcome"], response.Data["delivery_confirmed"]), nil
+	return bot.server.botExecuteSMS(ctx, action.DeviceID, action.Argument, action.Text)
 }
 
 func (bot *telegramBot) executeESIMSwitch(ctx context.Context, action telegramPendingAction) (string, error) {
-	stored, _, physicalID, err := bot.device(action.DeviceID)
-	if err != nil {
-		return "", err
-	}
-	operationContext, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	desiredData := stored.NetworkEnabled && !stored.VoWiFiEnabled
-	dataRuntime := bot.server.cellularDataRuntime()
-	bot.server.clearPublicIP(stored.ID)
-	dataRuntime.invalidateWithMaintenancePhase(stored.ID, desiredData, "recovering", "", "profile_switching")
-	switchCompleted := false
-	defer func() {
-		if !switchCompleted {
-			dataRuntime.invalidate(stored.ID, desiredData, "failed", "Telegram eSIM profile switch did not complete")
-		}
-	}()
-	if err := bot.server.devices.ESIMSwitchProfile(operationContext, physicalID, action.TargetICCID, action.TargetAID); err != nil {
-		return "", err
-	}
-	if desiredData {
-		snapshot, refreshErr := bot.server.devices.Refresh(operationContext, physicalID)
-		if refreshErr != nil {
-			return "", fmt.Errorf("refresh modem after profile switch: %w", refreshErr)
-		}
-		request := bot.server.cellularNetworkRequest(operationContext, stored, &snapshot)
-		request.Enabled = true
-		dataRuntime.requestWithIdentity(stored.ID, physicalID, request, strings.TrimSpace(snapshot.ICCID))
-	} else {
-		dataRuntime.invalidate(stored.ID, false, "disabled", "")
-	}
-	switchCompleted = true
-	return "Profile 切换成功，模块恢复后已校验当前 ICCID：" + action.TargetICCID, nil
+	return bot.server.botExecuteESIMSwitch(ctx, action.DeviceID, action.TargetICCID, action.TargetAID)
 }
 
 func (bot *telegramBot) executeSimpleCallAction(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, action string) {
@@ -1366,20 +1235,7 @@ func (bot *telegramBot) executeSimpleCallAction(ctx context.Context, config tele
 		bot.sendText(ctx, config, chatID, fmt.Sprintf("用法：/%s <设备ID>", map[string]string{"status": "calls", "answer": "answer", "hangup": "hangup"}[action]), nil)
 		return
 	}
-	stored, entry, physicalID, err := bot.device(deviceID)
-	if err != nil {
-		bot.sendText(ctx, config, chatID, "通话操作失败："+err.Error(), nil)
-		return
-	}
-	transport, controller, err := bot.telegramCallTransport(stored, entry)
-	result := ""
-	if err == nil {
-		if transport == "vowifi" {
-			result, err = bot.executeSimpleVoWiFiCallAction(ctx, deviceID, action, controller)
-		} else {
-			result, err = bot.executeSimpleCellularCallAction(ctx, physicalID, action)
-		}
-	}
+	result, transport, err := bot.server.botCallAction(ctx, deviceID, action)
 	outcome := "success"
 	if err != nil {
 		outcome = "failure"
@@ -1391,28 +1247,7 @@ func (bot *telegramBot) executeSimpleCallAction(ctx context.Context, config tele
 }
 
 func (bot *telegramBot) telegramCallTransport(stored store.Device, entry device.Device) (string, VoWiFiCallController, error) {
-	if stored.VoWiFiEnabled {
-		if bot.server.vowifi == nil {
-			return "", nil, errors.New("设备卡片处于 VoWiFi 模式，但 VoWiFi 运行时不可用")
-		}
-		state, err := bot.server.vowifi.State(stored.ID)
-		if err != nil {
-			return "", nil, fmt.Errorf("读取 VoWiFi 通话状态失败: %w", err)
-		}
-		if !state.IMSReady {
-			detail := firstNonEmpty(state.LastError, state.LastReason, "IMS 尚未注册")
-			return "", nil, fmt.Errorf("设备卡片处于 VoWiFi 模式，但 IMS 未就绪（%s）：%s", firstNonEmpty(string(state.Phase), "idle"), detail)
-		}
-		controller, ok := bot.server.vowifi.(VoWiFiCallController)
-		if !ok {
-			return "", nil, errors.New("当前 VoWiFi 运行时不支持 IMS 通话信令")
-		}
-		return "vowifi", controller, nil
-	}
-	if entry.Snapshot != nil && entry.Snapshot.FlightMode {
-		return "", nil, errors.New("设备处于飞行模式且 VoWiFi 未启用，无法处理蜂窝来电")
-	}
-	return "cellular", nil, nil
+	return bot.server.botCallTransport(stored, entry)
 }
 
 func telegramSIPDiagnostic(call vowifi.Call) string {
@@ -1444,22 +1279,6 @@ func telegramIMSStateLabel(state string) string {
 	default:
 		return firstNonEmpty(state, "未知状态")
 	}
-}
-
-func (bot *telegramBot) telegramCellularCalls(ctx context.Context, physicalID string) ([]map[string]any, error) {
-	queryContext, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	if !bot.server.supportsCLCC(queryContext, physicalID) {
-		return nil, errors.New("该模块固件不支持 AT+CLCC 查询")
-	}
-	if err := queryContext.Err(); err != nil {
-		return nil, err
-	}
-	response, err := bot.server.devices.ExecuteAT(queryContext, physicalID, "AT+CLCC")
-	if err != nil {
-		return nil, err
-	}
-	return parseCLCC(response), nil
 }
 
 func telegramCellularCallInt(call map[string]any, key string) int {
@@ -1500,51 +1319,6 @@ func telegramCallFinalError(err error) (string, bool) {
 	}
 }
 
-func (bot *telegramBot) executeSimpleVoWiFiCallAction(ctx context.Context, deviceID, action string, controller VoWiFiCallController) (string, error) {
-	calls, err := controller.Calls(deviceID)
-	if err != nil {
-		return "", err
-	}
-	operationContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	switch action {
-	case "status":
-		return formatTelegramIMSCalls(calls), nil
-	case "answer":
-		callID, err := resolveVoWiFiCallID(controller, deviceID, "", "ringing")
-		if err != nil {
-			return "", err
-		}
-		call, err := controller.AnswerCall(operationContext, deviceID, callID)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("📞 已通过 VoWiFi IMS 接听 %s（%s）。", firstNonEmpty(call.Number, "未知号码"), call.ID), nil
-	case "hangup":
-		count := 0
-		var failures []string
-		for _, call := range calls {
-			if call.State == "ended" || call.State == "failed" {
-				continue
-			}
-			if err := controller.HangupCall(operationContext, deviceID, call.ID); err != nil {
-				failures = append(failures, err.Error())
-				continue
-			}
-			count++
-		}
-		if len(failures) > 0 {
-			return "", errors.New(strings.Join(failures, "; "))
-		}
-		if count == 0 {
-			return "", errors.New("当前没有可挂断的 VoWiFi 通话")
-		}
-		return fmt.Sprintf("已通过 VoWiFi IMS 挂断 %d 路通话。", count), nil
-	default:
-		return "", errors.New("未知通话操作")
-	}
-}
-
 func formatTelegramIMSCalls(calls []vowifi.Call) string {
 	if len(calls) == 0 {
 		return "VoWiFi IMS：当前没有通话。"
@@ -1558,36 +1332,7 @@ func formatTelegramIMSCalls(calls []vowifi.Call) string {
 }
 
 func (bot *telegramBot) executeSimpleCellularCallAction(ctx context.Context, physicalID, action string) (string, error) {
-	switch action {
-	case "status":
-		calls, err := bot.telegramCellularCalls(ctx, physicalID)
-		if err != nil {
-			if final, ok := telegramCallFinalError(err); ok && final == "NO CARRIER" {
-				return "基站直连：当前没有活动通话。", nil
-			}
-			return "", err
-		}
-		return formatTelegramCellularCalls(calls), nil
-	case "answer", "hangup":
-		operationContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		answer := action == "answer"
-		err := bot.server.applyManualCellularCallAction(operationContext, physicalID, 0, answer)
-		switch {
-		case errors.Is(err, device.ErrCellularCallControlUnavailable):
-			return "", errors.New("该模块固件不支持 AT+CLCC，无法确认要操作的来电")
-		case errors.Is(err, device.ErrCellularCallNotMatched):
-			return "", errors.New("当前没有唯一匹配的蜂窝来电，请先查询通话状态")
-		case err != nil:
-			return "", err
-		case answer:
-			return "📞 基站来电已接通。", nil
-		default:
-			return "已确认蜂窝来电结束。", nil
-		}
-	default:
-		return "", errors.New("未知通话操作")
-	}
+	return bot.server.botCellularCallAction(ctx, physicalID, action)
 }
 
 func formatTelegramCellularCalls(calls []map[string]any) string {
@@ -1619,21 +1364,7 @@ func (bot *telegramBot) handleATCommand(ctx context.Context, config telegramRunt
 }
 
 func (bot *telegramBot) executeATCommand(ctx context.Context, deviceID, command string) (string, error) {
-	command = strings.TrimSpace(command)
-	if err := validateATCommand(command, false); err != nil {
-		return "", err
-	}
-	_, _, physicalID, err := bot.device(deviceID)
-	if err != nil {
-		return "", err
-	}
-	operationContext, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	response, err := bot.server.devices.ExecuteAT(operationContext, physicalID, command)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("设备：%s\n> %s\n\n%s", deviceID, command, formatTelegramAT(response)), nil
+	return bot.server.botExecuteAT(ctx, deviceID, command)
 }
 
 func (bot *telegramBot) handleUSSDCommand(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, code string) {
@@ -1649,13 +1380,7 @@ func (bot *telegramBot) handleUSSDCommand(ctx context.Context, config telegramRu
 }
 
 func (bot *telegramBot) executeUSSDCommand(ctx context.Context, deviceID, code string) (device.USSDResult, error) {
-	stored, _, physicalID, err := bot.device(deviceID)
-	if err != nil {
-		return device.USSDResult{}, err
-	}
-	operationContext, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	return bot.server.startUSSD(operationContext, stored, physicalID, code)
+	return bot.server.botStartUSSD(ctx, deviceID, code)
 }
 
 func (bot *telegramBot) handleUSSDReply(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, sessionID, input string) {
@@ -1761,8 +1486,7 @@ func formatTelegramUSSD(deviceID string, result device.USSDResult) string {
 }
 
 func (bot *telegramBot) handleVoWiFi(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, operation string) {
-	stored, entry, physicalID, err := bot.device(deviceID)
-	if err != nil {
+	if _, _, _, err := bot.device(deviceID); err != nil {
 		bot.sendText(ctx, config, chatID, "VoWiFi 操作失败："+err.Error(), bot.homeKeyboard())
 		return
 	}
@@ -1775,87 +1499,8 @@ func (bot *telegramBot) handleVoWiFi(ctx context.Context, config telegramRuntime
 		bot.sendVoWiFiMenu(ctx, config, chatID, adminID, deviceID)
 		return
 	}
-	var state vowifi.State
-	switch operation {
-	case "on", "off":
-		enabled := operation == "on"
-		if enabled && stored.NetworkEnabled {
-			bot.sendText(ctx, config, chatID, "VoWiFi 操作失败：请先关闭漫游数据。", bot.homeKeyboard())
-			return
-		}
-		if enabled && entry.Snapshot != nil {
-			if reason := device.RegionBlockReason(entry.Snapshot.IMSI); reason != "" {
-				bot.sendText(ctx, config, chatID, "VoWiFi 操作被拒绝："+reason, nil)
-				return
-			}
-		}
-		previous := stored.VoWiFiEnabled
-		dataRuntime := bot.server.cellularDataRuntime()
-		desiredData := stored.NetworkEnabled && !stored.VoWiFiEnabled
-		maintenancePhase := "disabled"
-		bot.server.clearPublicIP(stored.ID)
-		if desiredData {
-			maintenancePhase = "recovering"
-		}
-		dataRuntime.invalidateWithMaintenancePhase(stored.ID, desiredData, maintenancePhase, "", "vowifi")
-		// Telegram follows the same fail-closed transaction as the web API:
-		// RF is disabled before either starting or stopping VoWiFi. Stopping it
-		// never implicitly permits cellular registration.
-		if _, err = bot.server.devices.SetFlight(ctx, physicalID, true); err != nil {
-			bot.sendText(ctx, config, chatID, "VoWiFi 操作失败：无法进入飞行模式："+err.Error(), bot.homeKeyboard())
-			return
-		}
-		iccid := ""
-		if entry.Snapshot != nil {
-			iccid = strings.TrimSpace(entry.Snapshot.ICCID)
-		}
-		if iccid != "" {
-			policy, policyErr := bot.server.store.CardPolicy(ctx, iccid)
-			if errors.Is(policyErr, store.ErrNotFound) {
-				policy = store.CardPolicy{ICCID: iccid, IPVersion: "IPV4V6"}
-				policyErr = nil
-			}
-			if policyErr != nil {
-				bot.sendText(ctx, config, chatID, "VoWiFi 操作失败："+policyErr.Error(), bot.homeKeyboard())
-				return
-			}
-			policy.VoWiFiEnabled = enabled
-			policy.AirplaneEnabled = true
-			policy.NetworkEnabled = false
-			policy.Source = "manual"
-			if err = bot.server.store.UpsertCardPolicy(ctx, policy); err != nil {
-				bot.sendText(ctx, config, chatID, "VoWiFi 操作失败："+err.Error(), bot.homeKeyboard())
-				return
-			}
-		}
-		stored.VoWiFiEnabled = enabled
-		stored.NetworkEnabled = false
-		if err = bot.server.store.UpsertDevice(ctx, stored); err == nil {
-			dataRuntime.invalidate(stored.ID, false, "disabled", "")
-			state, err = bot.server.vowifi.RequestEnabled(deviceID, enabled)
-		}
-		if err != nil {
-			stored.VoWiFiEnabled = previous
-			_ = bot.server.store.UpsertDevice(ctx, stored)
-			if iccid != "" {
-				if policy, policyErr := bot.server.store.CardPolicy(ctx, iccid); policyErr == nil {
-					policy.VoWiFiEnabled = previous
-					policy.AirplaneEnabled = true
-					policy.NetworkEnabled = false
-					_ = bot.server.store.UpsertCardPolicy(ctx, policy)
-				}
-			}
-			if errors.Is(err, vowifiruntime.ErrOperationInProgress) && state.Enabled == enabled {
-				err = nil
-			}
-		}
-	case "reconnect":
-		if !stored.VoWiFiEnabled {
-			err = errors.New("请先启用 VoWiFi")
-		} else {
-			state, err = bot.server.vowifi.RequestReconnect(deviceID)
-		}
-	default:
+	state, err := bot.server.botVoWiFiOperation(ctx, deviceID, operation)
+	if errors.Is(err, errBotVoWiFiOperation) {
 		bot.sendText(ctx, config, chatID, "操作必须是 status、on、off 或 reconnect。", nil)
 		return
 	}
@@ -1933,19 +1578,7 @@ func (bot *telegramBot) notifyInboundSMS(ctx context.Context) {
 }
 
 func (bot *telegramBot) device(deviceID string) (store.Device, device.Device, string, error) {
-	deviceID = strings.TrimSpace(deviceID)
-	if deviceID == "" {
-		return store.Device{}, device.Device{}, "", errors.New("设备 ID 不能为空")
-	}
-	stored, err := bot.server.store.Device(context.Background(), deviceID)
-	if err != nil {
-		return store.Device{}, device.Device{}, "", err
-	}
-	entry, physicalID, present := bot.server.physicalForConfig(stored)
-	if !present {
-		return stored, entry, "", errors.New("设备不在线")
-	}
-	return stored, entry, physicalID, nil
+	return bot.server.botDevice(deviceID)
 }
 
 func (bot *telegramBot) authorized(config telegramRuntimeConfig, chatID, userID int64) bool {

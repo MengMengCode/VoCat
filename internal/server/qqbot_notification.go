@@ -18,8 +18,7 @@ import (
 	"vocat/internal/store"
 )
 
-// QQ 官方机器人开放平台：先用 AppID/AppSecret 换取 access_token，再调用
-// 单聊消息接口。主动消息受平台策略限制，被拒绝时按普通发送失败处理。
+// QQ 官方机器人开放平台：先用 AppID/AppSecret 换取 access_token，再调用单聊消息接口。
 const (
 	qqBotTokenURL    = "https://bots.qq.com/app/getAppAccessToken"
 	qqBotAPIBase     = "https://api.sgroup.qq.com"
@@ -178,6 +177,79 @@ func postQQBotNotification(
 		}
 		return nil
 	}
+}
+
+// replyQQBotMessage 以被动回复（带 msg_id 和 msg_seq）的方式回复用户的一条消息；
+// 令牌被拒绝时换新令牌重试一次。
+func replyQQBotMessage(
+	ctx context.Context,
+	env qqBotBindEnv,
+	appID, secret, openID, messageID string,
+	sequence int,
+	content string,
+) error {
+	payload, err := json.Marshal(map[string]any{
+		"content": content, "msg_type": 0, "msg_id": messageID, "msg_seq": sequence,
+	})
+	if err != nil {
+		return err
+	}
+	endpoint := strings.TrimRight(env.endpoints.APIBase, "/") + "/v2/users/" + url.PathEscape(openID) + "/messages"
+	for attempt := 0; ; attempt++ {
+		token, err := qqBotTokens.get(ctx, env.client, env.endpoints.TokenURL, appID, secret)
+		if err != nil {
+			return err
+		}
+		status, reply, err := postQQBotMessage(ctx, env.client, endpoint, token, payload)
+		if err != nil {
+			return err
+		}
+		if status == http.StatusUnauthorized && attempt == 0 {
+			qqBotTokens.invalidate(env.endpoints.TokenURL, appID, token)
+			continue
+		}
+		if status < 200 || status >= 300 || reply.errorCode() != 0 {
+			return fmt.Errorf("%w: QQ bot HTTP %d%s", errProviderRejected, status, reply.describe(openID))
+		}
+		return nil
+	}
+}
+
+// splitQQBotContent 把长文本按行切成不超过单条上限的若干段，最多 limit 段；超出部分截断。
+func splitQQBotContent(text string, limit int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	var chunks []string
+	var current []rune
+	flush := func() {
+		if chunk := strings.TrimSpace(string(current)); chunk != "" {
+			chunks = append(chunks, chunk)
+		}
+		current = current[:0]
+	}
+	for _, line := range strings.SplitAfter(text, "\n") {
+		runes := []rune(line)
+		if len(current)+len(runes) > maxQQBotContentRunes {
+			flush()
+		}
+		for len(runes) > maxQQBotContentRunes {
+			chunks = append(chunks, string(runes[:maxQQBotContentRunes]))
+			runes = runes[maxQQBotContentRunes:]
+		}
+		current = append(current, runes...)
+	}
+	flush()
+	if limit > 0 && len(chunks) > limit {
+		chunks = chunks[:limit]
+		last := []rune(chunks[limit-1])
+		if len(last) > maxQQBotContentRunes-2 {
+			last = last[:maxQQBotContentRunes-2]
+		}
+		chunks[limit-1] = string(last) + "\n…"
+	}
+	return chunks
 }
 
 // qqBotContent 把标题和正文合并为纯文本消息，并限制长度。

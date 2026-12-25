@@ -372,7 +372,7 @@ func sendSMSNotification(ctx context.Context, channel string, config map[string]
 		return sendMeowNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
 	}
 	if channel == "qqbot" {
-		return sendQQBotNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
+		return sendQQBotNotification(ctx, config, &message.DeviceID, message.Title(), qqBotSMSNotificationText(config, message))
 	}
 	switch channel {
 	case "bark":

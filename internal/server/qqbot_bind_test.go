@@ -29,6 +29,9 @@ type qqBotFakeGateway struct {
 	mu       sync.Mutex
 	identify map[string]any
 	replies  []map[string]any
+	// logins 记录每次连接的登录帧（op 2 Identify 或 op 6 Resume）；active 是当前连接数。
+	logins []map[string]any
+	active int
 	// invalidSession 为真时网关在 Identify 后返回 op 9。
 	invalidSession bool
 	// 扫码绑定：每个任务的密钥、轮询次数，以及决定轮询结果的函数。
@@ -137,6 +140,14 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 		return
 	}
 	defer conn.CloseNow()
+	gateway.mu.Lock()
+	gateway.active++
+	gateway.mu.Unlock()
+	defer func() {
+		gateway.mu.Lock()
+		gateway.active--
+		gateway.mu.Unlock()
+	}()
 	ctx := r.Context()
 	send := func(frame qqBotGatewayFrame) {
 		payload, _ := json.Marshal(frame)
@@ -154,13 +165,21 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 	_ = json.Unmarshal(raw, &identify)
 	gateway.mu.Lock()
 	gateway.identify = identify.D
+	gateway.logins = append(gateway.logins, map[string]any{"op": identify.Op, "d": identify.D})
 	gateway.mu.Unlock()
 	if gateway.invalidSession {
 		send(qqBotGatewayFrame{Op: 9, D: json.RawMessage(`false`)})
 		return
 	}
 	sequence := int64(1)
-	send(qqBotGatewayFrame{Op: 0, S: &sequence, T: "READY", D: json.RawMessage(`{"session_id":"s"}`)})
+	if identify.Op == 6 {
+		if resumed, ok := identify.D["seq"].(float64); ok {
+			sequence = int64(resumed) + 1
+		}
+		send(qqBotGatewayFrame{Op: 0, S: &sequence, T: "RESUMED", D: json.RawMessage(`""`)})
+	} else {
+		send(qqBotGatewayFrame{Op: 0, S: &sequence, T: "READY", D: json.RawMessage(`{"session_id":"s"}`)})
+	}
 	// 后台读取心跳，避免阻塞客户端写入；连接关闭时通知下面的循环退出。
 	closed := make(chan struct{})
 	go func() {
