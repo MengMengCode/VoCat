@@ -653,6 +653,102 @@ func (s *Store) DeleteSMSMessage(ctx context.Context, id int64) error {
 	return requireAffected(result)
 }
 
+// SupersedePendingConcatSMS deletes the pending-id rows ("concat:cellular_at:pending:<slot>:...")
+// whose modem records all belong to saved, a non-pending row of the same multipart SMS
+// ("concat:cellular_at:<slot>:..."): segments stored before their first segment arrived and
+// since merged into saved. Pending rows of another message that reused the reference keep
+// records saved does not hold, so they stay. saved keeps the earliest creation time, which it
+// returns, and is read if any superseded row was.
+func (s *Store) SupersedePendingConcatSMS(ctx context.Context, saved SMSMessage) (time.Time, error) {
+	rest, ok := strings.CutPrefix(saved.MessageID, ConcatMessageIDPrefix+"cellular_at:")
+	_, suffix, found := strings.Cut(rest, ":")
+	if !ok || !found || strings.HasPrefix(rest, "pending:") {
+		return saved.CreatedAt, nil
+	}
+	suffix = ":" + suffix
+	held := make(map[string]bool)
+	for _, record := range concatModemRecordIDs(saved.Extra) {
+		held[record] = true
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return saved.CreatedAt, fmt.Errorf("begin pending multipart SMS cleanup: %w", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, extra_json, created_at, is_read FROM sms_messages
+		WHERE device_id = ? AND message_id LIKE 'concat:cellular_at:pending:%'
+			AND substr(message_id, length(message_id) - length(?) + 1) = ?`,
+		saved.DeviceID, suffix, suffix)
+	if err != nil {
+		return saved.CreatedAt, fmt.Errorf("list pending multipart SMS: %w", err)
+	}
+	firstSeen := saved.CreatedAt
+	read := false
+	var stale []int64
+	for rows.Next() {
+		var id, createdAt int64
+		var extra string
+		var isRead bool
+		if err := rows.Scan(&id, &extra, &createdAt, &isRead); err != nil {
+			rows.Close()
+			return saved.CreatedAt, fmt.Errorf("read pending multipart SMS: %w", err)
+		}
+		records := concatModemRecordIDs(json.RawMessage(extra))
+		merged := len(records) > 0
+		for _, record := range records {
+			merged = merged && held[record]
+		}
+		if !merged {
+			continue
+		}
+		stale = append(stale, id)
+		read = read || isRead
+		if created := time.Unix(createdAt, 0).UTC(); created.Before(firstSeen) {
+			firstSeen = created
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return saved.CreatedAt, fmt.Errorf("list pending multipart SMS: %w", err)
+	}
+	for _, id := range stale {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sms_messages WHERE id = ?`, id); err != nil {
+			return saved.CreatedAt, fmt.Errorf("delete pending multipart SMS %d: %w", id, err)
+		}
+	}
+	if firstSeen.Before(saved.CreatedAt) {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_messages SET created_at = ? WHERE id = ?`,
+			firstSeen.Unix(), saved.ID); err != nil {
+			return saved.CreatedAt, fmt.Errorf("keep multipart SMS first-seen time: %w", err)
+		}
+	}
+	if read && !saved.Read {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_messages SET is_read = 1 WHERE id = ?`, saved.ID); err != nil {
+			return saved.CreatedAt, fmt.Errorf("keep multipart SMS read state: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return saved.CreatedAt, fmt.Errorf("commit pending multipart SMS cleanup: %w", err)
+	}
+	return firstSeen, nil
+}
+
+// concatModemRecordIDs lists the physical modem records merged into a multipart row.
+func concatModemRecordIDs(extra json.RawMessage) []string {
+	var document struct {
+		Records map[string][]string `json:"concat_modem_records"`
+	}
+	if json.Unmarshal(extra, &document) != nil {
+		return nil
+	}
+	var ids []string
+	for _, records := range document.Records {
+		ids = append(ids, records...)
+	}
+	return ids
+}
+
 func (s *Store) DeleteSMSThread(
 	ctx context.Context,
 	deviceID string,

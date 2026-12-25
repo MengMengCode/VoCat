@@ -979,6 +979,124 @@ func TestSyncModemSMSKeepsIncompleteMultipartSegmentsUntilMerged(t *testing.T) {
 	}
 }
 
+func TestSyncModemSMSMergesSegmentStoredBelowItsFirstSegment(t *testing.T) {
+	// Segment 2 arrives first and takes the lower slot; segment 1 lands above it
+	// in the next arrival-triggered scan.
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "part two", &receivedAt))
+	if deleted := fixture.scan(); len(deleted) != 0 {
+		t.Fatalf("first scan deleted %v, want the lone segment kept", deleted)
+	}
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(1, 1, "part one ", &receivedAt))
+	fixture.controller.mu.Unlock()
+	if deleted := fixture.scan(); strings.Join(deleted, ",") != "SM:0,SM:1" {
+		t.Fatalf("second scan deleted %v", deleted)
+	}
+	stored := fixture.stored()
+	if len(stored) != 1 || stored[0].Body != "part one part two" ||
+		!store.ConcatSMSReadyToNotify(stored[0].MessageID, stored[0].Extra) {
+		t.Fatalf("stored messages = %#v", stored)
+	}
+}
+
+func TestSyncModemSMSKeepsReadStateOfSupersededPendingSegment(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "part two", &receivedAt))
+	fixture.scan()
+	pending := fixture.stored()
+	if len(pending) != 1 {
+		t.Fatalf("stored messages = %#v, want the pending segment", pending)
+	}
+	if err := fixture.database.MarkSMSMessagesRead(fixture.ctx, []int64{pending[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(1, 1, "part one ", &receivedAt))
+	fixture.controller.mu.Unlock()
+	fixture.scan()
+	if stored := fixture.stored(); len(stored) != 1 || !stored[0].Read {
+		t.Fatalf("stored messages = %#v, want one read row", stored)
+	}
+}
+
+func TestSyncModemSMSMergesSegmentBelowFirstSegmentWithoutAutoClear(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "part two", &receivedAt))
+	if err := developer.SetAutoClearModemStorage(fixture.ctx, fixture.database, false); err != nil {
+		t.Fatal(err)
+	}
+	fixture.scan()
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(1, 1, "part one ", &receivedAt))
+	fixture.controller.mu.Unlock()
+	if deleted := fixture.scan(); len(deleted) != 0 {
+		t.Fatalf("deleted %v with auto-clear off", deleted)
+	}
+	if stored := fixture.stored(); len(stored) != 1 || stored[0].Body != "part one part two" {
+		t.Fatalf("stored messages = %#v, want the pending copy gone", stored)
+	}
+}
+
+func TestSyncModemSMSKeepsLowerSegmentOfAnotherSubmissionApart(t *testing.T) {
+	// Segment 2 of an older message that reused the reference waits in slot 0;
+	// segment 1 of a newer one lands in slot 1. They must not be merged.
+	older := time.Unix(1_700_000_000, 0).UTC()
+	newer := older.Add(3 * time.Hour)
+	fixture := newMultipartSyncFixture(t, multipartSegment(0, 2, "old two", &older))
+	fixture.scan()
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(1, 1, "new one ", &newer))
+	fixture.controller.mu.Unlock()
+	if deleted := fixture.scan(); len(deleted) != 0 {
+		t.Fatalf("deleted %v, want both incomplete segments kept", deleted)
+	}
+	stored := fixture.stored()
+	if len(stored) != 2 {
+		t.Fatalf("stored messages = %#v, want two separate incomplete rows", stored)
+	}
+	for _, message := range stored {
+		if store.ConcatSMSReadyToNotify(message.MessageID, message.Extra) {
+			t.Fatalf("row %q marked complete", message.MessageID)
+		}
+	}
+}
+
+func TestSyncModemSMSKeepsFirstSeenTimeOfSupersededPendingSegment(t *testing.T) {
+	// A 3-part message: segment 2 was saved under a pending id long ago; segment 1
+	// arrives below it while segment 3 is still missing. The hold counts from the
+	// pending row's first sighting.
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	part := func(index, sequence int, body string) device.SMSMessage {
+		segment := multipartSegment(index, sequence, body, &receivedAt)
+		segment.Concat = &device.SMSConcatInfo{Reference: 41, Total: 3, Sequence: sequence}
+		return segment
+	}
+	two := part(0, 2, "two ")
+	fixture := newMultipartSyncFixture(t, two)
+	pendingSource := modemSMSConcatSources([]device.SMSMessage{two})[modemSMSStorageKey(two)]
+	firstSeen := time.Now().Add(-2 * time.Hour).Truncate(time.Second).UTC()
+	extra, err := json.Marshal(map[string]any{"concat": two.Concat, "modem_record_id": modemSMSRecordID(two)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.database.SaveModemSMSMessage(fixture.ctx, store.SMSMessage{
+		MessageID: modemSMSMessageID(two, multipartIMEI, multipartDeviceID, multipartPeer, pendingSource),
+		DeviceID:  multipartDeviceID, ModemIMEI: multipartIMEI, Peer: multipartPeer, Direction: "inbound",
+		Body: two.Text, Source: "cellular_at", PartsTotal: 3, Extra: extra, CreatedAt: firstSeen,
+	}, modemSMSRecordID(two)); err != nil {
+		t.Fatal(err)
+	}
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, part(1, 1, "one "))
+	fixture.controller.mu.Unlock()
+	fixture.scan()
+	stored := fixture.stored()
+	if len(stored) != 1 || !stored[0].CreatedAt.Equal(firstSeen) {
+		t.Fatalf("stored messages = %#v, want one row first seen at %v", stored, firstSeen)
+	}
+}
+
 func TestSyncModemSMSClearsStaleIncompleteMultipart(t *testing.T) {
 	// The carrier lost segment 2 and segment 1's SCTS failed to decode. VoCat
 	// first stored the group longer ago than the default hold limit.

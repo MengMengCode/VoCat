@@ -904,6 +904,18 @@ func (s *Server) syncModemSMS(ctx context.Context, onlyDevice string) {
 				}
 				continue
 			}
+			if message.Concat != nil && message.Concat.Total > 1 {
+				// A segment saved in an earlier scan, before its first segment arrived,
+				// sits in a pending-id row. Once this row holds it, that copy is
+				// redundant; its creation time is the group's first sighting.
+				firstSeen, err := s.store.SupersedePendingConcatSMS(ctx, saveResult.Message)
+				if err != nil {
+					s.logger.Warn("supersede pending multipart SMS failed", "category", "sms",
+						"device_id", config.ID, "error", err)
+				} else {
+					saveResult.Message.CreatedAt = firstSeen
+				}
+			}
 			if autoClear {
 				if message.Concat != nil && message.Concat.Total > 1 {
 					if _, seen := concatSafeToClear[messageID]; !seen {
@@ -1092,7 +1104,7 @@ func (s *Server) smsLocalPhone(
 // single long SMS into several rows. The real first-segment slot also keeps
 // messages that reuse the same UDH reference in distinct groups.
 func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
-	firstSlots := make(map[string][]int)
+	firsts := make(map[string][]device.SMSMessage)
 	for _, message := range messages {
 		if message.Concat == nil || message.Concat.Total <= 1 || message.Concat.Sequence != 1 {
 			continue
@@ -1102,10 +1114,10 @@ func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
 			continue
 		}
 		key := modemSMSConcatKey(message, peer)
-		firstSlots[key] = append(firstSlots[key], message.Index)
+		firsts[key] = append(firsts[key], message)
 	}
-	for key := range firstSlots {
-		sort.Ints(firstSlots[key])
+	for key := range firsts {
+		sort.Slice(firsts[key], func(i, j int) bool { return firsts[key][i].Index < firsts[key][j].Index })
 	}
 
 	result := make(map[string]string)
@@ -1118,11 +1130,21 @@ func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
 			continue
 		}
 		source := ""
-		for _, firstSlot := range firstSlots[modemSMSConcatKey(message, peer)] {
-			if firstSlot > message.Index {
+		candidates := firsts[modemSMSConcatKey(message, peer)]
+		for _, first := range candidates {
+			if first.Index > message.Index {
 				break
 			}
-			source = fmt.Sprintf("cellular_at:%d", firstSlot)
+			source = fmt.Sprintf("cellular_at:%d", first.Index)
+		}
+		if source == "" {
+			// A later segment can sit below its first segment (out-of-order arrival
+			// into a freed slot). Join it only to a first segment the service center
+			// stamped at the same time, so a leftover segment of an older message that
+			// reused the reference stays apart.
+			if first, ok := sameSubmissionFirstSegment(message, candidates); ok {
+				source = fmt.Sprintf("cellular_at:%d", first.Index)
+			}
 		}
 		if source == "" {
 			source = fmt.Sprintf("cellular_at:pending:%d", message.Index)
@@ -1130,6 +1152,32 @@ func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
 		result[modemSMSStorageKey(message)] = source
 	}
 	return result
+}
+
+// modemSMSSameSubmissionWindow bounds the service-center timestamp difference
+// between segments of one multipart SMS; the carrier stamps them together.
+const modemSMSSameSubmissionWindow = 5 * time.Minute
+
+// sameSubmissionFirstSegment returns the first segment whose service-center
+// timestamp is closest to the segment's, within modemSMSSameSubmissionWindow.
+// Without timestamps on both, the match is unproven and none is returned.
+func sameSubmissionFirstSegment(segment device.SMSMessage, firsts []device.SMSMessage) (device.SMSMessage, bool) {
+	var best device.SMSMessage
+	found := false
+	if segment.ServiceCenterTimestamp == nil {
+		return best, false
+	}
+	bestGap := modemSMSSameSubmissionWindow
+	for _, first := range firsts {
+		if first.ServiceCenterTimestamp == nil {
+			continue
+		}
+		gap := first.ServiceCenterTimestamp.Sub(*segment.ServiceCenterTimestamp).Abs()
+		if gap <= bestGap {
+			best, bestGap, found = first, gap, true
+		}
+	}
+	return best, found
 }
 
 func modemSMSConcatKey(message device.SMSMessage, peer string) string {
