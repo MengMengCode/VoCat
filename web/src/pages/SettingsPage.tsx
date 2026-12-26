@@ -803,7 +803,7 @@ export default function SettingsPage() {
   return (
     <div className="mx-auto max-w-5xl">
       <PageHeader title={t("系统设置")} subtitle={t("管理网关参数与运行信息")} />
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 sm:gap-8 lg:grid-cols-2">
         <SecurityCard
           value={password}
           onChange={(patch) => setPassword((prev) => ({ ...prev, ...patch }))}
@@ -880,16 +880,16 @@ export default function SettingsPage() {
           </>
         ) : null}
 
-        <div className="notify-card ui-card group relative overflow-hidden p-8 lg:col-span-2">
+        <div className="notify-card ui-card group relative overflow-hidden p-4 sm:p-8 lg:col-span-2">
           <CardDecor />
-          <div className="relative z-10 mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center gap-3">
+          <div className="relative z-10 mb-5 flex flex-col gap-3 sm:mb-6 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
               <CardIcon>
                 <AlertRegular className="text-[24px]" />
               </CardIcon>
               <CardTitle title={t("通知")} subtitle={t("Telegram / Bark / Email / Pushplus / Webhook / 企业微信 / 飞书 / Lark 群机器人 / MeoW / QQ 机器人")} />
             </div>
-            <Button variant="primary" loading={savingNotif} disabled={loadingNotif || !qqBindReady || startingQQBind || qqCancelPending || qqSyncPending || qqBotBindActive(qqBind)} onClick={onSaveNotifications} className="!border-0" icon={<CheckmarkRegular />}>
+            <Button variant="primary" loading={savingNotif} disabled={loadingNotif || !qqBindReady || startingQQBind || qqCancelPending || qqSyncPending || qqBotBindActive(qqBind)} onClick={onSaveNotifications} className="!border-0 w-full justify-center sm:w-auto" icon={<CheckmarkRegular />}>
               {t("保存通知配置")}
             </Button>
           </div>

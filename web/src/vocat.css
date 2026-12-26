@@ -59,7 +59,9 @@ html {
 }
 html, body {
   height: 100%;
+  min-height: 100dvh;
   margin: 0;
+  overflow-x: clip;
 }
 body {
   background: #f9fafb;
@@ -492,5 +494,40 @@ html.dark .glass-modal {
 
 .websheet-frame-shell { height: min(680px, 78vh); }
 @media (max-width: 640px) {
-  .websheet-frame-shell { height: min(620px, calc(100vh - 140px)); }
+  .websheet-frame-shell { height: min(620px, calc(100dvh - 140px)); }
+}
+
+/* ---- Mobile polish (scoped to narrow viewports; desktop untouched) ---- */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  /* Prevent iOS Safari auto-zoom when focusing form fields on touch devices. */
+  input[type="text"],
+  input[type="password"],
+  input[type="search"],
+  input[type="number"],
+  input[type="email"],
+  input[type="url"],
+  input[type="tel"],
+  input[type="date"],
+  input[type="time"],
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+
+  .devices-layout {
+    gap: 0.875rem;
+  }
+
+  .sms-action-sheet {
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
 }

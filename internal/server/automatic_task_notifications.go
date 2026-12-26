@@ -17,6 +17,7 @@ import (
 	"net/smtp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vocat/internal/store"
@@ -114,6 +115,31 @@ func sendAutomaticTaskNotification(ctx context.Context, channel string, config m
 	}
 }
 
+var (
+	telegramNotifyClientMu    sync.Mutex
+	telegramNotifyClientProxy string
+	telegramNotifyClient      *http.Client
+)
+
+func sharedTelegramNotifyClient(ctx context.Context, proxy string) (*http.Client, error) {
+	proxy = strings.TrimSpace(proxy)
+	telegramNotifyClientMu.Lock()
+	defer telegramNotifyClientMu.Unlock()
+	if telegramNotifyClient != nil && telegramNotifyClientProxy == proxy {
+		return telegramNotifyClient, nil
+	}
+	client, err := persistentRestrictedHTTPClient(ctx, 8*time.Second, proxy)
+	if err != nil {
+		return nil, err
+	}
+	if telegramNotifyClient != nil {
+		telegramNotifyClient.CloseIdleConnections()
+	}
+	telegramNotifyClientProxy = proxy
+	telegramNotifyClient = client
+	return client, nil
+}
+
 func sendTelegramTextNotification(ctx context.Context, config map[string]any, deviceID, text string) error {
 	if !notificationMatchesDevice(configStrings(config, "device_ids"), deviceID) {
 		return nil
@@ -123,7 +149,7 @@ func sendTelegramTextNotification(ctx context.Context, config map[string]any, de
 	if err != nil {
 		return err
 	}
-	client, err := restrictedHTTPClient(ctx, 8*time.Second, configString(config, "proxy"))
+	client, err := sharedTelegramNotifyClient(ctx, configString(config, "proxy"))
 	if err != nil {
 		return err
 	}
