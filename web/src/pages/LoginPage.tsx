@@ -11,7 +11,7 @@ import { safeRedirect } from "../lib/safeRedirect";
 import { ssoErrorMessage, SSO_RESULT_MESSAGES } from "../lib/sso";
 
 const INPUT_CLASS =
-  "w-full rounded-lg border border-gray-200 bg-white/70 py-3 pl-10 pr-4 font-mono text-sm text-gray-900 placeholder-gray-400 outline-none transition-all focus:border-indigo-500/40 focus:ring-2 focus:ring-indigo-500/25 dark:border-white/10 dark:bg-black/20 dark:text-gray-100 dark:placeholder-gray-500";
+  "w-full min-h-[44px] rounded-lg border border-gray-200 bg-white/70 py-3 pl-10 pr-4 font-mono text-base sm:text-sm text-gray-900 placeholder-gray-400 outline-none transition-all focus:border-indigo-500/40 focus:ring-2 focus:ring-indigo-500/25 dark:border-white/10 dark:bg-black/20 dark:text-gray-100 dark:placeholder-gray-500";
 
 /** Offer local and enabled SSO sign-in while preserving safe return paths and callback notices. */
 export default function LoginPage() {
@@ -78,20 +78,20 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
-      <div className="animate-pulse-slow absolute -left-32 -top-32 h-[520px] w-[520px] rounded-full bg-indigo-500/15 blur-[120px] dark:bg-indigo-500/20" />
-      <div className="animate-pulse-slow absolute -bottom-32 -right-32 h-[520px] w-[520px] rounded-full bg-indigo-500/12 blur-[120px] [animation-delay:2s] dark:bg-indigo-500/16" />
+    <div className="relative flex min-h-dvh w-full items-center justify-center overflow-x-hidden overflow-y-auto px-4 py-6">
+      <div className="animate-pulse-slow pointer-events-none fixed -left-32 -top-32 h-[520px] w-[520px] rounded-full bg-indigo-500/15 blur-[120px] dark:bg-indigo-500/20" />
+      <div className="animate-pulse-slow pointer-events-none fixed -bottom-32 -right-32 h-[520px] w-[520px] rounded-full bg-indigo-500/12 blur-[120px] [animation-delay:2s] dark:bg-indigo-500/16" />
       <div className="relative w-full max-w-md p-1">
-        <div className="group relative overflow-hidden rounded-2xl border border-gray-100 bg-white/70 p-8 shadow-2xl backdrop-blur-xl dark:border-white/10 dark:bg-[#141418]/70">
+        <div className="group relative overflow-hidden rounded-2xl border border-gray-100 bg-white/70 p-6 shadow-2xl backdrop-blur-xl dark:border-white/10 dark:bg-[#141418]/70 sm:p-8">
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-indigo-500/8 to-transparent opacity-0 transition-opacity duration-500 group-hover:opacity-100" />
-          <div className="relative z-10 mb-10 text-center">
-            <div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-2xl bg-white shadow-lg shadow-indigo-500/20 ring-1 ring-black/5 transition-transform duration-300 group-hover:scale-105 dark:bg-white/10 dark:ring-white/10">
-              <BrandLogo className="h-14 w-14" />
+          <div className="relative z-10 mb-6 text-center sm:mb-10">
+            <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-white shadow-lg shadow-indigo-500/20 ring-1 ring-black/5 transition-transform duration-300 group-hover:scale-105 dark:bg-white/10 dark:ring-white/10 sm:mb-6 sm:h-20 sm:w-20">
+              <BrandLogo className="h-11 w-11 sm:h-14 sm:w-14" />
             </div>
-            <h2 className="bg-gradient-to-r from-gray-900 to-gray-600 bg-clip-text text-3xl font-bold text-transparent dark:from-white dark:to-gray-400">
+            <h2 className="bg-gradient-to-r from-gray-900 to-gray-600 bg-clip-text text-2xl font-bold text-transparent dark:from-white dark:to-gray-400 sm:text-3xl">
               vocat
             </h2>
-            <p className="mt-3 text-sm tracking-wide text-gray-500 dark:text-gray-400">{t("高通模块专业测试工具")}</p>
+            <p className="mt-2 text-sm tracking-wide text-gray-500 dark:text-gray-400 sm:mt-3">{t("高通模块专业测试工具")}</p>
           </div>
           {ssoNotice ? (
             <div role={ssoNotice.error ? "alert" : "status"} className={`relative z-10 mb-5 rounded-lg border px-3 py-3 text-sm leading-relaxed ${ssoNotice.error ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200" : "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/25 dark:bg-sky-500/10 dark:text-sky-200"}`}>

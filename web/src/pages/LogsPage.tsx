@@ -281,7 +281,7 @@ export default function LogsPage() {
         title={t("设备与业务日志")}
         subtitle={t("记录硬件、驻网、WiFi Calling、短信、通话和用户操作；敏感信息已自动打码")}
         actions={
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-nowrap items-center gap-1.5 sm:w-auto sm:gap-2">
             <Button
               onClick={togglePause}
               variant={paused ? "success" : "warning"}
@@ -365,7 +365,7 @@ export default function LogsPage() {
       <div className="ui-card overflow-hidden">
         <div
           ref={logContainerRef}
-          className="h-[60vh] min-h-[280px] overflow-auto font-mono text-sm bg-gray-900 dark:bg-black text-gray-100 p-4"
+          className="h-[58dvh] min-h-[280px] overflow-auto bg-gray-900 p-3 font-mono text-xs text-gray-100 dark:bg-black sm:h-[60vh] sm:p-4 sm:text-sm"
         >
           {filtered.length === 0 ? (
             <div className="text-gray-500 text-center py-8">

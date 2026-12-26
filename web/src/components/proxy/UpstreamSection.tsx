@@ -31,7 +31,7 @@ export function UpstreamSection({ rows, loading, error, onRetry, onEdit, onDelet
           </button>
         </div>
       ) : null}
-      <div className="overflow-x-auto">
+      <div className="hidden overflow-x-auto md:block">
         <table className="w-full min-w-[760px] text-left text-sm">
           <thead className="border-b border-gray-100 bg-gray-50/70 text-xs uppercase tracking-wide text-gray-500 dark:border-white/10 dark:bg-white/[0.025]">
             <tr>
@@ -79,6 +79,43 @@ export function UpstreamSection({ rows, loading, error, onRetry, onEdit, onDelet
           </tbody>
         </table>
       </div>
+      {rows.length > 0 ? (
+        <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+          {rows.map((row) => (
+            <div key={row.id} className="space-y-2.5 p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-gray-900 dark:text-white">{row.name || row.id}</div>
+                  <div className="mt-0.5 break-all font-mono text-xs text-gray-500 dark:text-gray-400">{row.addr}</div>
+                </div>
+                <Tag type={row.enabled ? "success" : "info"} className="shrink-0">{row.enabled ? t("已启用") : t("已禁用")}</Tag>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+                <span>{t("SIM / Profile 绑定")}: <b className="text-gray-800 dark:text-gray-200">{row.bindingCount}</b></span>
+                {row.countryNames.length ? (
+                  <div className="flex flex-wrap gap-1">
+                    {row.countryNames.map((countryName) => <Tag key={countryName} type="primary">{countryName}</Tag>)}
+                  </div>
+                ) : null}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                <Button
+                  size="small"
+                  variant={row.enabled ? "warning" : "success"}
+                  plain
+                  icon={row.enabled ? <PauseRegular /> : <PlayRegular />}
+                  loading={toggleBusyId === row.id}
+                  onClick={() => onToggle(row)}
+                  className="w-full justify-center"
+                >{row.enabled ? t("禁用") : t("启用")}</Button>
+                <Button size="small" icon={<DesktopRegular />} onClick={() => onOpenBindings(row)} className="w-full justify-center">{t("绑定")}</Button>
+                <Button size="small" icon={<EditRegular />} onClick={() => onEdit(row)} className="w-full justify-center">{t("编辑")}</Button>
+                <Button size="small" variant="danger" plain icon={<DeleteRegular />} onClick={() => onDelete(row)} className="w-full justify-center">{t("删除")}</Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {!loading && !rows.length ? (
         <div className="flex flex-col items-center justify-center px-6 py-16 text-center text-gray-400">
           <GlobeRegular className="mb-3 text-4xl" />

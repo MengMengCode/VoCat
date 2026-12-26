@@ -448,7 +448,7 @@ export default function AutomaticTasksPage() {
       />
 
       <div className="ui-card overflow-hidden">
-        <div className="overflow-x-auto">
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[1040px] text-left text-sm">
             <thead className="border-b border-gray-100 bg-gray-50/70 text-xs uppercase tracking-wide text-gray-500 dark:border-white/10 dark:bg-white/[0.025]">
               <tr>
@@ -500,6 +500,42 @@ export default function AutomaticTasksPage() {
             </tbody>
           </table>
         </div>
+        {tasks.length > 0 ? (
+          <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+            {tasks.map((task) => (
+              <div key={task.id} className="space-y-2.5 p-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {task.taskType !== "call" && <Switch checked={task.enabled} loading={busy === task.id} size="small" onChange={() => void toggle(task)} />}
+                    <span className="truncate text-sm font-semibold text-gray-900 dark:text-white">{task.name}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Tag type={task.environment === "vowifi" ? "primary" : "warning"}>{environmentLabel(task.environment)}</Tag>
+                    {task.lastStatus ? <Tag type={task.lastStatus === "success" ? "success" : "danger"}>{task.lastStatus === "success" ? t("成功") : t("失败")}</Tag> : null}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+                  <span>{deviceByID.get(task.deviceId)?.name || task.deviceId} (…{task.profileIccid.slice(-6)})</span>
+                  <span>{taskTypeLabel(task.taskType)}</span>
+                  <span>{t("每 {days} 天").replace("{days}", String(task.intervalDays))} · {task.runTime}</span>
+                </div>
+                {task.taskType !== "call" ? (
+                  <div className="text-[11px] text-gray-400">{t("下次执行")}：{formatDateTime(task.nextRunAt)}</div>
+                ) : null}
+                {task.lastError ? <div className="break-words text-xs text-red-500">{task.lastError}</div> : null}
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  {task.taskType !== "call" ? (
+                    <>
+                      <Button size="small" icon={<PlayRegular />} loading={busy === task.id} onClick={() => void runNow(task)} className="w-full justify-center">{t("执行")}</Button>
+                      <Button size="small" icon={<EditRegular />} onClick={() => edit(task)} className="w-full justify-center">{t("编辑")}</Button>
+                    </>
+                  ) : null}
+                  <Button size="small" variant="danger" plain icon={<DeleteRegular />} loading={busy === task.id} onClick={() => void remove(task)} className="w-full justify-center">{t("删除")}</Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
         {!loading && !tasks.length ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center text-gray-400">
             <SendClockRegular className="mb-3 text-4xl" />
@@ -511,8 +547,8 @@ export default function AutomaticTasksPage() {
       </div>
 
       <div className="ui-card mt-5 overflow-hidden">
-        <div className="border-b border-gray-100 px-5 py-4 dark:border-white/10"><h3 className="font-bold">{t("最近执行记录")}</h3></div>
-        <div className="overflow-x-auto">
+        <div className="border-b border-gray-100 px-4 py-3.5 dark:border-white/10 sm:px-5 sm:py-4"><h3 className="font-bold">{t("最近执行记录")}</h3></div>
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[800px] text-left text-sm">
             <thead className="bg-gray-50/70 text-xs text-gray-500 dark:bg-white/[0.025]"><tr><th className="px-4 py-3">{t("任务")}</th><th className="px-4 py-3">{t("设备")}</th><th className="px-4 py-3">{t("状态")}</th><th className="px-4 py-3">{t("排队时间")}</th><th className="px-4 py-3">{t("尝试次数")}</th><th className="px-4 py-3">{t("结果")}</th></tr></thead>
             <tbody className="divide-y divide-gray-100 dark:divide-white/10">
@@ -522,6 +558,28 @@ export default function AutomaticTasksPage() {
             </tbody>
           </table>
         </div>
+        {runs.length > 0 ? (
+          <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+            {runs.map((run) => (
+              <div key={run.id} className="space-y-1.5 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium text-gray-900 dark:text-white">{taskByID.get(run.taskId)?.name || `#${run.taskId}`}</span>
+                  <Tag type={run.status === "success" ? "success" : run.status === "failed" ? "danger" : run.status === "running" ? "warning" : "info"} className="shrink-0">
+                    {({ queued: t("排队中"), running: t("执行中"), success: t("成功"), failed: t("失败") })[run.status]}
+                  </Tag>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  <span>{deviceByID.get(run.deviceId)?.name || run.deviceId}</span>
+                  <span>{formatDateTime(run.scheduledAt)}</span>
+                  <span>#{run.attempts}</span>
+                </div>
+                <div className={run.error ? "break-words text-xs text-red-500" : "break-words text-xs text-gray-600 dark:text-gray-300"}>
+                  {run.error || run.output || "--"}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
 		{!runs.length ? <div className="p-8 text-center text-sm text-gray-400">{t("暂无执行记录")}</div> : null}
 		{runsTotal > 0 ? (
           <div className="border-t border-gray-100 px-5 py-3 dark:border-white/10">

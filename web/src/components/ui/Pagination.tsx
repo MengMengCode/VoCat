@@ -62,9 +62,9 @@ export function Pagination({
   if (total <= 0) return null;
 
   return (
-    <div className={cx("flex flex-wrap items-center gap-x-3 gap-y-2", className)}>
+    <div className={cx("flex flex-wrap items-center justify-between gap-x-3 gap-y-2", className)}>
       <span className="text-xs text-gray-400">{t("共 {total} 条").replace("{total}", String(total))}</span>
-      <div className="flex items-center gap-1 sm:ml-auto">
+      <div className="flex flex-wrap items-center gap-1 sm:ml-auto">
         {onPageSizeChange ? (
           <Select
             value={String(pageSize)}

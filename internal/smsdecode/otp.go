@@ -99,21 +99,27 @@ var excludedPermanentCredentialKeywords = [...]string{
 // Control messages (such as OMTP Visual Voicemail), permanent credential
 // notices, and long informational messages are excluded.
 func IsVerificationCodeSMS(body string) bool {
+	return ExtractVerificationCode(body) != ""
+}
+
+// ExtractVerificationCode returns the 4–8 digit one-time verification code
+// found in body, or "" when body is not a verification code SMS.
+func ExtractVerificationCode(body string) string {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxOTPRuneLength {
-		return false
+		return ""
 	}
 	if isPureASCIIDigits(trimmed, 4, 8) {
-		return true
+		return trimmed
 	}
 	normalized := normalizeVVMBody(trimmed)
 	if strings.HasPrefix(normalized, vvmSyncPrefix) || strings.HasPrefix(normalized, vvmStatusPrefix) {
-		return false
+		return ""
 	}
 	if hasPermanentCredentialKeyword(trimmed) {
-		return false
+		return ""
 	}
-	return hasAssociatedOTPCode(trimmed)
+	return extractAssociatedOTPCode(trimmed)
 }
 
 func hasPermanentCredentialKeyword(text string) bool {
@@ -146,7 +152,7 @@ func isASCIILetter(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
 }
 
-func hasAssociatedOTPCode(text string) bool {
+func extractAssociatedOTPCode(text string) string {
 	n := len(text)
 	for i := 0; i < n; {
 		if !isASCIIDigit(text[i]) {
@@ -163,12 +169,12 @@ func hasAssociatedOTPCode(text string) bool {
 			before, after := text[:i], text[j:]
 			if otpLabelBeforeDigits.MatchString(before) || otpLabelAfterDigits.MatchString(after) ||
 				(otpInstructionBeforeDigits.MatchString(before) && otpPurposeAfterDigits.MatchString(after)) {
-				return true
+				return text[i:j]
 			}
 		}
 		i = j
 	}
-	return false
+	return ""
 }
 
 func isValidOTPDigitSpan(text string, start, end int) bool {

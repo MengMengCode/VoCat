@@ -184,15 +184,15 @@ export function AuthenticatedShell({
   }
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-full min-h-dvh">
       {!isMobile && (
         <aside
           className={cx(
-            "ui-glass sidebar-shell relative h-full transition-[width] duration-200",
+            "ui-glass sidebar-shell relative flex h-full shrink-0 flex-col transition-[width] duration-200",
             collapsed ? "w-[52px]" : "w-[232px]",
           )}
         >
-          <div className={cx("flex h-14 items-center px-4", collapsed && "justify-center px-0")}>
+          <div className={cx("flex h-14 shrink-0 items-center px-4", collapsed && "justify-center px-0")}>
             <BrandLogo className="sidebar-brand-logo" />
             {!collapsed && (
               <div className="ml-3">
@@ -201,33 +201,33 @@ export function AuthenticatedShell({
               </div>
             )}
           </div>
-          {menuList(collapsed)}
-          {!collapsed && <div className="absolute bottom-4 w-full px-3">{userCard()}</div>}
+          <div className="min-h-0 flex-1 overflow-y-auto pb-2">{menuList(collapsed)}</div>
+          {!collapsed && <div className="shrink-0 px-3 pb-4 pt-2">{userCard()}</div>}
         </aside>
       )}
 
       <Drawer open={isMobile && mobileOpen} onClose={() => setMobileOpen(false)} className="mobile-drawer">
-        <div className="sidebar-shell relative h-full bg-white/95 backdrop-blur-md dark:bg-[#141418]/95">
-          <div className="flex h-16 items-center px-4">
+        <div className="sidebar-shell flex h-full flex-col bg-white/95 backdrop-blur-md dark:bg-[#141418]/95">
+          <div className="flex h-14 shrink-0 items-center px-4 pt-[env(safe-area-inset-top)]">
             <BrandLogo className="sidebar-brand-logo" />
             <div className="ml-3">
               <div className="sidebar-brand-title">vocat</div>
               <div className="text-[10px] font-medium leading-tight tracking-wide text-gray-400 dark:text-gray-500">{t("高通模块测试工具")}</div>
             </div>
           </div>
-          {menuList(false)}
-          <div className="absolute bottom-4 w-full px-3">{userCard()}</div>
+          <div className="min-h-0 flex-1 overflow-y-auto pb-2">{menuList(false)}</div>
+          <div className="shrink-0 px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]">{userCard()}</div>
         </div>
       </Drawer>
 
       <div className="flex h-full min-w-0 flex-1 flex-col">
-        <header className="ui-glass sticky top-0 z-10 flex h-14 items-center justify-between border-b border-gray-100 px-4 dark:border-white/5 sm:px-5">
-          <div className="flex items-center gap-2">
+        <header className="ui-glass sticky top-0 z-10 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-gray-100 px-3 dark:border-white/5 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
               onClick={toggle}
               aria-label={collapsed ? t("展开侧栏") : t("收起侧栏")}
-              className="rounded-lg px-2 py-1.5 text-gray-500 transition-colors hover:bg-black/5 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-white/10 dark:hover:text-gray-200"
+              className="shrink-0 rounded-lg px-2 py-1.5 text-gray-500 transition-colors hover:bg-black/5 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-white/10 dark:hover:text-gray-200"
             >
               {!isMobile && !collapsed ? (
                 <PanelLeftContractRegular className="h-5 w-5" />
@@ -235,15 +235,21 @@ export function AuthenticatedShell({
                 <PanelLeftExpandRegular className="h-5 w-5" />
               )}
             </button>
+            {isMobile && (
+              <div className="flex min-w-0 items-center gap-2">
+                <BrandLogo className="h-6 w-6 shrink-0" />
+                <span className="sidebar-brand-title !text-lg">vocat</span>
+              </div>
+            )}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
             <VersionBadge />
             <LanguageSwitch />
             <SwitchDark isDark={isDark} onToggle={onToggleTheme} />
           </div>
         </header>
-        <main className="flex-1 overflow-auto bg-gray-50/50 p-4 dark:bg-transparent sm:p-6">
-          <div className="main-inner mx-auto w-full">
+        <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-gray-50/50 px-3.5 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] dark:bg-transparent sm:p-6">
+          <div className="main-inner mx-auto w-full min-w-0">
             <ErrorBoundary title={t("页面渲染失败")}>
               <Outlet />
             </ErrorBoundary>

@@ -156,7 +156,7 @@ export default function ExportProxyPage() {
 
       <div className="ui-card overflow-hidden">
         {error ? <div className="border-b border-red-200 bg-red-50 p-3 text-sm text-red-600 dark:border-red-500/20 dark:bg-red-500/10 dark:text-red-300">{error}</div> : null}
-        <div className="overflow-x-auto">
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[900px] text-left text-sm">
             <thead className="border-b border-gray-100 bg-gray-50/70 text-xs uppercase tracking-wide text-gray-500 dark:border-white/10 dark:bg-white/[0.025]">
               <tr>
@@ -203,6 +203,37 @@ export default function ExportProxyPage() {
             </tbody>
           </table>
         </div>
+        {configs.length > 0 ? (
+          <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+            {configs.map((config) => {
+              const status = statusByID.get(config.id);
+              const device = deviceByID.get(config.deviceId);
+              return (
+                <div key={config.id} className="space-y-2.5 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="truncate text-sm font-semibold text-gray-900 dark:text-white">{config.name}</span>
+                      <Tag type="primary" className="shrink-0">{config.mode.toUpperCase()}</Tag>
+                    </div>
+                    <Switch checked={config.enabled} loading={busy === config.id} onChange={() => void toggle(config)} size="small" />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+                    <span>{device?.name || config.deviceId} ({config.interface})</span>
+                    <span className="font-mono">{status?.listen || `${config.listenHost}:${config.listenPort}`}</span>
+                    <span className={status?.running ? "font-medium text-green-600" : status?.error ? "font-medium text-red-500" : "text-gray-400"}>
+                      {status?.running ? t("运行中") : status?.error ? t("错误") : t("已停用")}
+                    </span>
+                  </div>
+                  {status?.error ? <div className="break-words text-xs text-red-500">{status.error}</div> : null}
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                    <Button size="small" icon={<EditRegular />} onClick={() => edit(config)} className="w-full justify-center">{t("编辑")}</Button>
+                    <Button size="small" variant="danger" plain icon={<DeleteRegular />} loading={busy === config.id} onClick={() => void remove(config)} className="w-full justify-center">{t("删除")}</Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
         {!loading && !configs.length ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center text-gray-400">
             <GlobeRegular className="mb-3 text-4xl" />

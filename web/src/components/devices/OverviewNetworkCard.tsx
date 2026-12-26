@@ -88,9 +88,9 @@ export function OverviewNetworkCard({ device, onOpenOperatorSelection, onOpenCel
 			{vowifiRegistered ? (
 			  <>{t("WiFi Calling 已注册")}</>
             ) : registered ? (
-              <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex flex-wrap items-center gap-1.5">
                 <CountryFlag countryCode={modem?.operatorCountryCode} />
-                <span>{modem?.operator || "--"}</span>{" "}
+                <span className="break-words">{modem?.operator || "--"}</span>{" "}
                 {modem?.networkMode ? <span className="opacity-70">· {netMode}</span> : null}
               </span>
             ) : (

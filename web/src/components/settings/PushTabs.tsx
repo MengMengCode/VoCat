@@ -264,21 +264,21 @@ export function WebhookTab({ value, onChange, testing, onTest }: PushChannelProp
           </div>
           {rows.length === 0 ? <EmptyLine>{t("尚未配置自定义请求头，例如 Authorization、X-Api-Key 等。")}</EmptyLine> : null}
           {rows.map((row, index) => (
-            <div key={row.id} className="flex items-center gap-2">
+            <div key={row.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-1.5 sm:flex sm:gap-2">
               <Input
                 list={HEADER_LIST_ID}
                 value={row.key}
                 onChange={(e) => updateRow(index, { key: e.target.value })}
                 disabled={off}
                 placeholder={t("选择或输入 Header 名")}
-                className="flex-1"
+                className="min-w-0 sm:flex-1"
               />
               <Input
                 value={row.value}
                 onChange={(e) => updateRow(index, { value: e.target.value })}
                 disabled={off}
                 placeholder={t("值，如 Bearer xxx")}
-                className="flex-1"
+                className="min-w-0 sm:flex-1"
               />
               <Button variant="danger" plain onClick={() => removeRow(index)} disabled={off} aria-label={t("删除")} icon={<DeleteRegular />} />
             </div>
