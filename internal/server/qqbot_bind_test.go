@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,8 +31,11 @@ type qqBotFakeGateway struct {
 	identify map[string]any
 	replies  []map[string]any
 	// logins 记录每次连接的登录帧（op 2 Identify 或 op 6 Resume）；active 是当前连接数。
-	logins []map[string]any
-	active int
+	logins     []map[string]any
+	loginTimes []time.Time
+	active     int
+	// resumeClose 非零时网关用该关闭码拒绝 Resume。
+	resumeClose websocket.StatusCode
 	// invalidSession 为真时网关在 Identify 后返回 op 9。
 	invalidSession bool
 	// 扫码绑定：每个任务的密钥、轮询次数，以及决定轮询结果的函数。
@@ -166,7 +170,12 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 	gateway.mu.Lock()
 	gateway.identify = identify.D
 	gateway.logins = append(gateway.logins, map[string]any{"op": identify.Op, "d": identify.D})
+	gateway.loginTimes = append(gateway.loginTimes, time.Now())
 	gateway.mu.Unlock()
+	if identify.Op == 6 && gateway.resumeClose != 0 {
+		_ = conn.Close(gateway.resumeClose, "")
+		return
+	}
 	if gateway.invalidSession {
 		send(qqBotGatewayFrame{Op: 9, D: json.RawMessage(`false`)})
 		return
@@ -552,6 +561,98 @@ func TestQQBotQRBindRejectsUndecryptableSecret(t *testing.T) {
 	waitQQBotBind(t, api, qqBotBindFailed)
 	if _, err := api.database.NotificationSetting(context.Background(), "qqbot"); err == nil {
 		t.Fatal("failed binding saved a setting")
+	}
+}
+
+func TestQQBotGatewaySlotsAllowOneConnectionPerBot(t *testing.T) {
+	var slots qqBotGatewaySlots
+	ctx := context.Background()
+	yielded := make(chan struct{})
+	release, err := slots.acquire(ctx, "1", false, func() { close(yielded) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 其他机器人不受影响。
+	other, err := slots.acquire(ctx, "2", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+
+	// 不抢占时只等待，ctx 结束后放弃，也不会请持有者让出。
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := slots.acquire(waitCtx, "1", false, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting acquire = %v", err)
+	}
+	select {
+	case <-yielded:
+		t.Fatal("a waiting acquire asked the holder to yield")
+	default:
+	}
+
+	// 抢占时请持有者让出，但要等它释放之后才能取得。
+	acquired := make(chan func(), 1)
+	go func() {
+		next, err := slots.acquire(ctx, "1", true, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		acquired <- next
+	}()
+	select {
+	case <-yielded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a preempting acquire did not ask the holder to yield")
+	}
+	select {
+	case <-acquired:
+		t.Fatal("acquired before the holder released")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	release() // 重复释放不影响新的持有者。
+	next := <-acquired
+	if _, held := slots.held["1"]; !held {
+		t.Fatal("a repeated release dropped the new holder")
+	}
+	next()
+}
+
+// 扫码后的上线登录断开之前，远程控制不能用同一个机器人建立第二条连接。
+func TestQQBotControlWaitsForOnlineLoginAfterQRBind(t *testing.T) {
+	const hold = 300 * time.Millisecond
+	gateway := newQQBotFakeGateway(t)
+	useQQBotControlPollInterval(t)
+	environment := qqBotBindEnvironment
+	qqBotBindEnvironment = func(ctx context.Context, config map[string]any) (qqBotBindEnv, error) {
+		env, err := environment(ctx, config)
+		env.onlineHold = hold
+		return env, err
+	}
+	t.Cleanup(func() { qqBotBindEnvironment = environment })
+	gateway.qrResult = func(_ string, _ int, key []byte) map[string]any {
+		return map[string]any{
+			"status": qqBotQRCompleted, "bot_appid": qqBotTestAppID,
+			"bot_encrypt_secret": sealQQBotSecret(t, key, qqBotTestSecret), "user_openid": qqBotControlTestOpenID,
+		}
+	}
+	api := newSettingsAPITest(t)
+	// 已开启远程控制但还没有绑定接收方：绑定完成后远程控制立即满足连接条件。
+	saveQQBotControlSetting(t, api.database, map[string]any{"target_openid": ""})
+	ctx, cancel := context.WithCancel(context.Background())
+	api.server.StartQQBotControl(ctx)
+	t.Cleanup(func() {
+		cancel()
+		api.server.StopQQBotBinding()
+	})
+	beginQQBotBind(t, api, `{"mode":"qr"}`)
+	waitQQBotBind(t, api, qqBotBindBound)
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return len(g.logins) >= 2 && g.active == 1 })
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gap := gateway.loginTimes[1].Sub(gateway.loginTimes[0]); gap < hold {
+		t.Fatalf("control logged in %s after the online login, want at least %s", gap, hold)
 	}
 }
 

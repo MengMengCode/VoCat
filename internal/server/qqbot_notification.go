@@ -258,11 +258,16 @@ func qqBotContent(title, text string) string {
 	if title = strings.TrimSpace(title); title != "" {
 		content = title + "\n" + content
 	}
-	runes := []rune(content)
-	if len(runes) > maxQQBotContentRunes {
-		content = string(runes[:maxQQBotContentRunes-1]) + "…"
+	return truncateQQBotText(content, maxQQBotContentRunes)
+}
+
+// truncateQQBotText 把文本限制在 limit 个字符以内，截断时以省略号结尾。
+func truncateQQBotText(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
 	}
-	return content
+	return string(runes[:max(limit-1, 0)]) + "…"
 }
 
 type qqBotReply struct {

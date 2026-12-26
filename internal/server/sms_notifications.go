@@ -59,6 +59,7 @@ func smsNotificationRetryDelay(consecutiveFailures int) time.Duration {
 var smsOnlyNotificationChannels = []string{"bark", "email", "pushplus", "webhook", "wecom", "lark", "meow", "qqbot"}
 
 type smsNotification struct {
+	ID          int64 // stored message ID; 0 when the notification has no stored SMS
 	DeviceID    string
 	DeviceName  string
 	DeviceLabel string
@@ -342,6 +343,7 @@ func (s *Server) newSMSNotification(ctx context.Context, message store.SMSMessag
 		}
 	}
 	notification := smsNotification{
+		ID:          message.ID,
 		DeviceID:    deviceID,
 		DeviceName:  name,
 		DeviceLabel: firstNonEmpty(name, deviceID, "--"),
@@ -372,7 +374,7 @@ func sendSMSNotification(ctx context.Context, channel string, config map[string]
 		return sendMeowNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
 	}
 	if channel == "qqbot" {
-		return sendQQBotNotification(ctx, config, &message.DeviceID, message.Title(), qqBotSMSNotificationText(config, message))
+		return sendQQBotSMSNotification(ctx, config, message)
 	}
 	switch channel {
 	case "bark":
