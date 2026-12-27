@@ -131,7 +131,7 @@ export function CallDetails({ call, deviceLabel, onBack, onDelete }: {
           <Button variant="text" icon={<ArrowLeftRegular />} onClick={onBack}>{t("返回")}</Button>
         </div>
       )}
-      <div className="flex items-start justify-between gap-3 border-b border-gray-100 p-5 dark:border-white/10">
+      <div className="flex items-start justify-between gap-3 border-b border-gray-100 p-3.5 dark:border-white/10 sm:p-5">
         <div className="min-w-0">
           <div className="flex items-center gap-1">
             <h3 className="break-all text-lg font-extrabold leading-6 text-gray-900 dark:text-white" dir="auto">
@@ -152,7 +152,7 @@ export function CallDetails({ call, deviceLabel, onBack, onDelete }: {
           {deleteButton("record")}
         </div>
       </div>
-      <div className="space-y-6 p-5">
+      <div className="space-y-5 p-3.5 sm:space-y-6 sm:p-5">
         {call.hasAudio
           ? <CallRecording key={call.id} call={call} deleteButton={deleteButton("audio")} />
           : (

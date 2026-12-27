@@ -45,9 +45,9 @@ function CardIcon({ children, small }: { children: ReactNode; small?: boolean })
 
 function CardTitle({ title, subtitle }: { title: string; subtitle: string }) {
   return (
-    <div>
-      <h3 className="text-lg font-bold text-gray-800 dark:text-gray-100">{title}</h3>
-      <p className="text-xs text-gray-500">{subtitle}</p>
+    <div className="min-w-0">
+      <h3 className="text-base font-bold text-gray-800 dark:text-gray-100 sm:text-lg">{title}</h3>
+      <p className="text-xs leading-relaxed text-gray-500">{subtitle}</p>
     </div>
   );
 }
@@ -67,7 +67,7 @@ export function SecurityCard({
 }) {
   const { t } = useI18n();
   return (
-    <div className="ui-card group relative overflow-hidden p-8">
+    <div className="ui-card group relative overflow-hidden p-4 sm:p-8">
       <CardDecor />
       <div className="relative z-10 mb-6 flex items-center gap-3">
         <CardIcon>
@@ -133,22 +133,22 @@ export function SystemInfoCard({
 }) {
   const { t } = useI18n();
   return (
-    <div className="ui-card group relative overflow-hidden p-8">
+    <div className="ui-card group relative overflow-hidden p-4 sm:p-8">
       <CardDecor />
-      <div className="relative z-10 mb-6 flex items-center gap-3">
+      <div className="relative z-10 mb-5 flex items-center gap-3 sm:mb-6">
         <CardIcon>
           <InfoRegular className="text-[24px]" />
         </CardIcon>
         <CardTitle title={t("系统信息")} subtitle={t("运行环境")} />
       </div>
-      <div className="relative z-10 space-y-4 text-sm">
+      <div className="relative z-10 space-y-3 text-sm sm:space-y-4">
         <div className="rounded-lg bg-gray-50 p-3 dark:bg-white/5">
           <FieldRow label={t("版本")} value={info.version} monospace>
-            <div className="flex items-center justify-end gap-3">
-              <Button size="small" variant="primary" className="!border-0" loading={checkingUpdate} onClick={onCheckUpdate}>
+            <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
+              <Button size="small" variant="primary" className="!border-0 shrink-0" loading={checkingUpdate} onClick={onCheckUpdate}>
                 {t("检查更新")}
               </Button>
-              <span>{info.version || "Unknown"}</span>
+              <span className="truncate">{info.version || "Unknown"}</span>
             </div>
           </FieldRow>
         </div>

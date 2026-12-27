@@ -82,7 +82,7 @@ export default function DashboardPage() {
         subtitle={t("实时监测模组检测状态与出口连通性")}
         actions={<RefreshButton loading={devicesLoading} onClick={fetchDevices} />}
       />
-      <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="mb-4 grid grid-cols-1 gap-3 sm:mb-6 sm:gap-4 md:grid-cols-2 xl:grid-cols-4">
         <HostInfoCard info={host?.host} />
         <HostPerfCard perf={host?.perf} />
         <UpcomingTasksCard tasks={upcomingTasks} />

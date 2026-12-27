@@ -92,14 +92,14 @@ export default function CallsPage() {
   const filtered = !!query || filter !== "all" || device !== "all";
 
   return (
-    <div ref={page} className="sms-page flex h-[calc(100dvh-140px)] min-h-[420px] flex-col">
+    <div ref={page} className="sms-page flex h-[calc(100dvh-116px)] min-h-[460px] flex-col sm:h-[calc(100dvh-140px)]">
       <PageHeader
         title={t("语音检测")}
         subtitle={t("查看各设备的来电记录，收听和下载语音留言")}
         actions={(
-          <div className="flex shrink-0 items-center gap-2">
-            <Button icon={<SettingsRegular />} onClick={() => setSettingsOpen(true)}>{t("语音设置")}</Button>
-            <RefreshButton loading={loading} onClick={() => { void loadCalls(); void loadDevices(); }} />
+          <div className="flex w-full flex-nowrap items-center gap-2 sm:w-auto">
+            <Button icon={<SettingsRegular />} className="flex-1 sm:flex-none" onClick={() => setSettingsOpen(true)}>{t("语音设置")}</Button>
+            <RefreshButton loading={loading} className="flex-1 sm:flex-none" onClick={() => { void loadCalls(); void loadDevices(); }} />
           </div>
         )}
       />

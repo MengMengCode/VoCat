@@ -112,7 +112,7 @@ export function DeviceAtTab({ deviceId, backendMode, atPort, running }: DeviceAt
               />
             </div>
             <div className="space-y-1 self-end">
-              <div className="select-none text-[11px] font-bold uppercase tracking-wider opacity-0">{t("操作")}</div>
+              <div className="hidden select-none text-[11px] font-bold uppercase tracking-wider opacity-0 md:block">{t("操作")}</div>
               <div className="flex items-center justify-end gap-2">
                 <Button onClick={() => setLog([])}>{t("清空")}</Button>
                 <Button variant="primary" loading={sending} disabled={!cmd} onClick={send} className="!border-0">
@@ -121,9 +121,9 @@ export function DeviceAtTab({ deviceId, backendMode, atPort, running }: DeviceAt
               </div>
             </div>
           </div>
-          <div className="mt-3 flex items-center justify-end gap-3">
-            <div className="flex items-center gap-2 text-sm text-orange-600 dark:text-orange-400">
-              <WarningRegular className="text-base" />
+          <div className="mt-3 flex items-start justify-between gap-3 sm:items-center sm:justify-end">
+            <div className="flex min-w-0 items-start gap-2 text-xs text-orange-600 dark:text-orange-400 sm:items-center sm:text-sm">
+              <WarningRegular className="mt-0.5 shrink-0 text-base sm:mt-0" />
               <span>{t("强制模式允许发送部分默认被拦截的 AT 指令（如切网、短信、USSD），误操作可能导致断网或费用扣除。")}</span>
             </div>
             <Switch checked={force} onChange={setForce} ariaLabel={t("强制发送 AT 指令")} />

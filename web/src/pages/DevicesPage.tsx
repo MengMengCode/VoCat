@@ -717,9 +717,9 @@ export default function DevicesPage() {
         title={t("设备管理")}
         subtitle={t("接管 EC20 模组并执行射频、网络、SIM 与终端功能检测")}
         actions={
-          <div className="flex items-center gap-2">
-            <RefreshButton loading={listLoading} onClick={refreshAll} />
-            <Button loading={rescanning} onClick={handleRescan} icon={<ArrowSyncRegular />}>
+          <div className="flex w-full flex-nowrap items-center gap-1.5 sm:w-auto sm:gap-2">
+            <RefreshButton loading={listLoading} onClick={refreshAll} className="shrink-0" />
+            <Button loading={rescanning} onClick={handleRescan} className="flex-1 sm:flex-none" icon={<ArrowSyncRegular />}>
               {t("重新扫描")}
             </Button>
             <Button
@@ -727,7 +727,7 @@ export default function DevicesPage() {
               onClick={openAddDialog}
               disabled={addAtLimit}
               title={addAtLimit ? t("设备数量已达上限，无法继续添加") : undefined}
-              className="!border-0"
+              className="flex-1 !border-0 sm:flex-none"
               icon={<AddRegular />}
             >
               {t("添加设备")}
@@ -788,9 +788,9 @@ export default function DevicesPage() {
 				wifiCallingOnly={isReader}
 				modemControlOnly={isNative410}
               />
-              <div className="device-detail-tabs ui-card p-6">
+              <div className="device-detail-tabs ui-card p-3.5 sm:p-6">
                 <Tabs tabs={tabItems} value={activeTab} onChange={handleTabChange} />
-                <div className="mt-5">
+                <div className="mt-4 sm:mt-5">
                   {activeTab === "overview" ? overviewNode : null}
                   {activeTab === "esim" ? (
                     <DeviceEsimTab

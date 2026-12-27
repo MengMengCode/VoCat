@@ -314,9 +314,9 @@ export default function ProxyPage() {
         title={t("代理管理")}
         subtitle={t("管理 VoWiFi 上游代理、MCC 国家规则以及实体 SIM / eSIM Profile 绑定")}
         actions={(
-          <div className="flex gap-2">
-            <Button icon={<GlobeRegular />} onClick={() => setCountryDialogOpen(true)}>{t("MCC 国家规则")}</Button>
-            <Button variant="primary" icon={<AddRegular />} onClick={() => openUpstreamDialog()}>{t("新增代理")}</Button>
+          <div className="flex w-full flex-nowrap items-center gap-2 sm:w-auto">
+            <Button icon={<GlobeRegular />} className="flex-1 sm:flex-none" onClick={() => setCountryDialogOpen(true)}>{t("MCC 国家规则")}</Button>
+            <Button variant="primary" icon={<AddRegular />} className="flex-1 sm:flex-none" onClick={() => openUpstreamDialog()}>{t("新增代理")}</Button>
           </div>
         )}
       />

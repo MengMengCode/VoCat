@@ -76,14 +76,14 @@ export function CardIncomingCallPolicy({ iccid }: { iccid: string }) {
             disabled={savedAction === null || saving}
             value={savedAction === null ? "" : draft}
             onChange={(event) => setDraft(event.target.value as IncomingCallAction)}
-            className="h-8 min-w-0 rounded-lg border border-[#dcdfe6] bg-white px-2 text-sm text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]/50 disabled:opacity-60 dark:border-white/15 dark:bg-[#1c1c22] dark:text-gray-100"
+            className="h-8 min-w-0 flex-1 rounded-lg border border-[#dcdfe6] bg-white px-2 text-sm text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]/50 disabled:opacity-60 dark:border-white/15 dark:bg-[#1c1c22] dark:text-gray-100 sm:flex-none"
           >
             {savedAction === null && <option value="">{t("加载中...")}</option>}
             {Object.entries(incomingCallActionLabels).map(([action, label]) => (
               <option key={action} value={action}>{t(label)}</option>
             ))}
           </select>
-          <Button variant="primary" loading={saving} disabled={savedAction === null || draft === savedAction} onClick={() => void save()}>
+          <Button variant="primary" className="shrink-0" loading={saving} disabled={savedAction === null || draft === savedAction} onClick={() => void save()}>
             {t("保存")}
           </Button>
         </div>

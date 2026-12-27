@@ -20,7 +20,7 @@ export function HTTPSCard({
   const zh = lang === "zh";
   const enabled = !!value?.enabled;
   return (
-    <div className="ui-card group relative overflow-hidden p-8">
+    <div className="ui-card group relative overflow-hidden p-4 sm:p-8">
       <CardDecor />
       <div className="relative z-10 mb-6 flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
