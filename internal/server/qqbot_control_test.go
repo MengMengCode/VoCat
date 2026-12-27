@@ -341,8 +341,16 @@ func newQQBotControllerTest(t *testing.T, devices fakeDeviceController, deviceID
 func (test *qqBotControllerTest) send(t *testing.T, text string) []string {
 	t.Helper()
 	var replies []string
-	test.controller.execute(context.Background(), test.config, text, func(reply string) { replies = append(replies, reply) })
+	test.controller.execute(context.Background(), test.config, test.bind(test.config.OpenID), text,
+		func(reply string) { replies = append(replies, reply) })
 	return replies
+}
+
+// bind 模拟读取到绑定为 openID 的配置，返回接收方的变化次数。
+func (test *qqBotControllerTest) bind(openID string) int {
+	test.controller.mu.Lock()
+	defer test.controller.mu.Unlock()
+	return test.controller.useRecipient(context.Background(), openID)
 }
 
 var qqBotConfirmCodePattern = regexp.MustCompile(`确认 ([0-9]{4})`)
@@ -843,8 +851,9 @@ func TestQQBotControlRebindDropsPreviousUserState(t *testing.T) {
 		if replies := test.send(t, "/ussd_reply 1"); !strings.Contains(replies[0], "没有等待回复") {
 			t.Fatalf("ussd_reply = %q", replies)
 		}
-		if len(*devices.inputs) != 0 {
-			t.Fatalf("USSD inputs = %q", *devices.inputs)
+		test.controller.background.Wait()
+		if len(*devices.inputs) != 0 || *devices.canceled != 1 {
+			t.Fatalf("USSD inputs = %q, network cancels = %d", *devices.inputs, *devices.canceled)
 		}
 	})
 	t.Run("pending", func(t *testing.T) {
@@ -972,7 +981,7 @@ func TestQQBotControlDropsResultsAfterRecipientChanges(t *testing.T) {
 			go func() { finished <- test.send(t, "/ussd *100#") }()
 			<-slow.started
 			for _, recipient := range recipients {
-				test.controller.useRecipient(recipient)
+				test.bind(recipient)
 			}
 			close(slow.release)
 			if replies := <-finished; !strings.Contains(replies[0], "1. Balance") {
@@ -986,7 +995,27 @@ func TestQQBotControlDropsResultsAfterRecipientChanges(t *testing.T) {
 			if len(*devices.inputs) != 0 || test.controller.ussd != nil {
 				t.Fatalf("USSD inputs = %q, session = %#v", *devices.inputs, test.controller.ussd)
 			}
+			// 没有人能再操作这个会话，应在网络侧结束它（开头的 /ussd_cancel 是第一次）。
+			test.controller.background.Wait()
+			if *devices.canceled != 2 {
+				t.Fatalf("network cancels = %d, want 2", *devices.canceled)
+			}
 		})
+	}
+}
+
+// 换绑前读到旧配置的命令不能把接收方改回原用户，也不能留下状态。
+func TestQQBotControlStaleCommandKeepsNewRecipient(t *testing.T) {
+	const newUser = "user-openid-2"
+	test := newQQBotControllerTest(t, fakeDeviceController{})
+	stale := test.bind(qqBotControlTestOpenID)
+	test.bind(newUser)
+	var replies []string
+	test.controller.execute(context.Background(), test.config, stale, "/at AT+CSQ",
+		func(reply string) { replies = append(replies, reply) })
+	qqBotConfirmCode(t, replies)
+	if test.controller.openID != newUser || test.controller.pending != nil {
+		t.Fatalf("recipient = %q, pending = %#v", test.controller.openID, test.controller.pending)
 	}
 }
 

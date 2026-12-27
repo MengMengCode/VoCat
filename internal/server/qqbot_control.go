@@ -192,6 +192,8 @@ type qqBotController struct {
 	queue  chan qqBotIncoming
 	// recent 是最近处理过的消息 ID，从旧到新；只由命令协程使用。
 	recent []string
+	// background 跟踪在网络侧结束旧 USSD 会话的协程。
+	background sync.WaitGroup
 
 	mu sync.Mutex
 	// openID 是下列状态所属的接收方；recipientChanges 在它每次变化时递增。
@@ -228,6 +230,7 @@ func (c *qqBotController) info(message string, args ...any) {
 // run 保持网关连接：配置满足条件时连接，断开后按指数退避重连；配置变化或绑定开始时断开。
 // 命令在独立协程中按顺序执行，长时间操作不阻塞网关读取。
 func (c *qqBotController) run(ctx context.Context) {
+	defer c.background.Wait()
 	var worker sync.WaitGroup
 	worker.Go(func() {
 		for message := range c.queue {
@@ -246,14 +249,12 @@ func (c *qqBotController) run(ctx context.Context) {
 			return
 		}
 		delay = qqBotControlPollInterval
-		config, ok, err := c.server.loadQQBotControlConfig(ctx)
+		// 这里也会丢弃原用户的状态：不能等新用户发来消息，否则绑回原用户时旧操作仍可确认。
+		config, ok, _, err := c.loadConfig(ctx)
 		if err != nil {
 			c.warn("load QQ bot control configuration", "error", err)
 			continue
 		}
-		// 解绑、关闭远程控制或换绑后立即丢弃原用户的状态；不能等新用户发来消息，否则绑回原用户时旧操作仍可确认。
-		// 不可用时 config.OpenID 为空。
-		c.useRecipient(config.OpenID)
 		if !ok || c.server.qqBotBindActive() {
 			resume, resumeKey, failures = qqBotGatewayResume{}, "", 0
 			continue
@@ -432,7 +433,7 @@ func (c *qqBotController) handle(ctx context.Context, message qqBotIncoming) {
 	if ctx.Err() != nil {
 		return
 	}
-	config, ok, err := c.server.loadQQBotControlConfig(ctx)
+	config, ok, recipientChanges, err := c.loadConfig(ctx)
 	if err != nil {
 		c.warn("load QQ bot control configuration", "error", err)
 		return
@@ -446,7 +447,7 @@ func (c *qqBotController) handle(ctx context.Context, message qqBotIncoming) {
 		return
 	}
 	reply := &qqBotReplier{controller: c, ctx: ctx, config: config, message: message}
-	c.execute(ctx, config, strings.TrimSpace(message.Content), reply.send)
+	c.execute(ctx, config, recipientChanges, strings.TrimSpace(message.Content), reply.send)
 }
 
 // firstDelivery 记录消息 ID；最近处理过同一条消息时返回 false。
@@ -461,30 +462,49 @@ func (c *qqBotController) firstDelivery(id string) bool {
 	return true
 }
 
-// useRecipient 切换到当前绑定的接收方；接收方变化时丢弃上一个用户留下的状态。返回当前的变化次数。
-func (c *qqBotController) useRecipient(openID string) int {
+// loadConfig 读取配置，并把状态切换到其中的接收方（不可用时为空）。读取和切换在同一把锁内完成，
+// 换绑前读到的旧配置不会把接收方改回去。返回当前的变化次数，供 finishCommand 核对。
+func (c *qqBotController) loadConfig(ctx context.Context) (qqBotControlConfig, bool, int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	config, ok, err := c.server.loadQQBotControlConfig(ctx)
+	if err != nil {
+		return qqBotControlConfig{}, false, 0, err
+	}
+	return config, ok, c.useRecipient(ctx, config.OpenID), nil
+}
+
+// useRecipient 切换到当前绑定的接收方；接收方变化时丢弃上一个用户留下的状态。返回当前的变化次数。
+// 调用方持有锁。
+func (c *qqBotController) useRecipient(ctx context.Context, openID string) int {
 	if c.openID != openID {
 		c.openID = openID
 		c.recipientChanges++
-		c.dropState()
+		c.dropState(ctx)
 	}
 	return c.recipientChanges
 }
 
 // finishCommand 在命令结束时调用。执行期间接收方变化过时，丢弃命令留下的状态（例如网络刚返回的
 // USSD 会话），否则会归到新用户名下。命令按顺序执行，此时不会有新用户的状态。
-func (c *qqBotController) finishCommand(recipientChanges int) {
+func (c *qqBotController) finishCommand(ctx context.Context, recipientChanges int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.recipientChanges != recipientChanges {
-		c.dropState()
+		c.dropState(ctx)
 	}
 }
 
-// dropState 丢弃属于接收方的全部状态；调用方持有锁。
-func (c *qqBotController) dropState() {
+// dropState 丢弃属于接收方的全部状态；调用方持有锁。丢弃后没有人能再操作 USSD 会话，
+// 因此在后台通知网络结束它。
+func (c *qqBotController) dropState(ctx context.Context) {
+	if session := c.ussd; session != nil {
+		c.background.Go(func() {
+			if err := c.endUSSD(ctx, session.SessionID); err != nil && ctx.Err() == nil {
+				c.warn("end USSD session of the previous QQ bot recipient", "device_id", session.DeviceID, "error", err)
+			}
+		})
+	}
 	c.pending, c.input, c.ussd = nil, nil, nil
 	c.profiles = map[string][]string{}
 }
@@ -516,12 +536,12 @@ func cutQQBotToken(text string) (string, string) {
 	return text[:index], strings.TrimSpace(text[index:])
 }
 
-// execute 解析并执行一条命令；send 用于回复。
-func (c *qqBotController) execute(ctx context.Context, config qqBotControlConfig, text string, send func(string)) {
+// execute 解析并执行一条命令；send 用于回复。config 和 recipientChanges 来自 loadConfig。
+func (c *qqBotController) execute(ctx context.Context, config qqBotControlConfig, recipientChanges int, text string, send func(string)) {
 	if text == "" {
 		return
 	}
-	defer c.finishCommand(c.useRecipient(config.OpenID))
+	defer c.finishCommand(ctx, recipientChanges)
 	word, rest := cutQQBotToken(text)
 	lower := strings.ToLower(word)
 	switch lower {
@@ -984,16 +1004,25 @@ func (c *qqBotController) replyUSSD(ctx context.Context, config qqBotControlConf
 	c.sendUSSDResult(session.DeviceID, result, send)
 }
 
+// endUSSD 在网络侧结束 USSD 会话；会话已经结束时也返回 nil。
+func (c *qqBotController) endUSSD(ctx context.Context, sessionID string) error {
+	operationContext, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := c.server.cancelUSSD(operationContext, sessionID)
+	if errors.Is(err, device.ErrUSSDSessionNotFound) || errors.Is(err, vowifi.ErrUSSISessionNotFound) {
+		return nil
+	}
+	return err
+}
+
 func (c *qqBotController) cancelUSSD(ctx context.Context, config qqBotControlConfig, send func(string)) {
 	session, ok := c.ussdSession(config, send)
 	if !ok {
 		return
 	}
-	operationContext, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err := c.server.cancelUSSD(operationContext, session.SessionID)
-	cancel()
+	err := c.endUSSD(ctx, session.SessionID)
 	c.audit(ctx, config, "ussd.cancel", "ussd_session", "interactive", err)
-	if err != nil && !errors.Is(err, device.ErrUSSDSessionNotFound) && !errors.Is(err, vowifi.ErrUSSISessionNotFound) {
+	if err != nil {
 		send("取消 USSD 会话失败：" + err.Error())
 		return
 	}
