@@ -19,7 +19,7 @@
     "@fontsource-variable/space-grotesk": "^5.3.0",
     "@fontsource/inter": "^5.3.2",
     "@fontsource/jetbrains-mono": "^5.3.0",
-    "@fontsource/space-grotesk": "^5.3.0",
+    "@fontsource/space-grotesk": "^5.3.1",
     "echarts": "^6.1.0",
     "lucide-react": "^1.61.0",
     "react": "^19.1.1",
