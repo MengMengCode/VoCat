@@ -942,6 +942,54 @@ func TestQQBotControlForgetsStateWhenBindingChanges(t *testing.T) {
 	}
 }
 
+// qqBotSlowUSSDDevices 的 USSD 请求在 release 关闭前不返回。
+type qqBotSlowUSSDDevices struct {
+	qqBotUSSDDevices
+	started chan struct{}
+	release chan struct{}
+}
+
+func (devices qqBotSlowUSSDDevices) USSD(ctx context.Context, id, code string) (device.USSDResult, error) {
+	close(devices.started)
+	<-devices.release
+	return devices.qqBotUSSDDevices.USSD(ctx, id, code)
+}
+
+// 命令执行期间换绑时，之后才返回的 USSD 会话不能归到新用户名下；绑回原用户时也一样。
+func TestQQBotControlDropsResultsAfterRecipientChanges(t *testing.T) {
+	const newUser = "user-openid-2"
+	for name, recipients := range map[string][]string{
+		"rebound":       {newUser},
+		"unbound":       {"", newUser},
+		"original user": {newUser, qqBotControlTestOpenID},
+	} {
+		t.Run(name, func(t *testing.T) {
+			test, devices := startQQBotUSSDTest(t)
+			test.send(t, "/ussd_cancel")
+			slow := qqBotSlowUSSDDevices{devices, make(chan struct{}), make(chan struct{})}
+			test.controller.server.devices = slow
+			finished := make(chan []string, 1)
+			go func() { finished <- test.send(t, "/ussd *100#") }()
+			<-slow.started
+			for _, recipient := range recipients {
+				test.controller.useRecipient(recipient)
+			}
+			close(slow.release)
+			if replies := <-finished; !strings.Contains(replies[0], "1. Balance") {
+				t.Fatalf("ussd replies = %q", replies)
+			}
+
+			test.config.OpenID = recipients[len(recipients)-1]
+			for _, command := range []string{"1", "/ussd_reply 1"} {
+				test.send(t, command)
+			}
+			if len(*devices.inputs) != 0 || test.controller.ussd != nil {
+				t.Fatalf("USSD inputs = %q, session = %#v", *devices.inputs, test.controller.ussd)
+			}
+		})
+	}
+}
+
 func TestQQBotLatestSMSExpires(t *testing.T) {
 	now := time.Now()
 	latest := &qqBotLatestSMSTarget{now: func() time.Time { return now }}

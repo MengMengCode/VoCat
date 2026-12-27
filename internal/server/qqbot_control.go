@@ -194,11 +194,12 @@ type qqBotController struct {
 	recent []string
 
 	mu sync.Mutex
-	// openID 是下列状态所属的接收方。
-	openID  string
-	pending *qqBotPendingAction
-	input   *qqBotInputState
-	ussd    *qqBotUSSDSession
+	// openID 是下列状态所属的接收方；recipientChanges 在它每次变化时递增。
+	openID           string
+	recipientChanges int
+	pending          *qqBotPendingAction
+	input            *qqBotInputState
+	ussd             *qqBotUSSDSession
 	// profiles 按设备保存最近一次 /esim 列表中各序号对应的 ICCID。
 	profiles map[string][]string
 }
@@ -460,14 +461,30 @@ func (c *qqBotController) firstDelivery(id string) bool {
 	return true
 }
 
-// useRecipient 切换到当前绑定的接收方；接收方变化时丢弃上一个用户留下的状态。
-func (c *qqBotController) useRecipient(openID string) {
+// useRecipient 切换到当前绑定的接收方；接收方变化时丢弃上一个用户留下的状态。返回当前的变化次数。
+func (c *qqBotController) useRecipient(openID string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.openID == openID {
-		return
+	if c.openID != openID {
+		c.openID = openID
+		c.recipientChanges++
+		c.dropState()
 	}
-	c.openID = openID
+	return c.recipientChanges
+}
+
+// finishCommand 在命令结束时调用。执行期间接收方变化过时，丢弃命令留下的状态（例如网络刚返回的
+// USSD 会话），否则会归到新用户名下。命令按顺序执行，此时不会有新用户的状态。
+func (c *qqBotController) finishCommand(recipientChanges int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.recipientChanges != recipientChanges {
+		c.dropState()
+	}
+}
+
+// dropState 丢弃属于接收方的全部状态；调用方持有锁。
+func (c *qqBotController) dropState() {
 	c.pending, c.input, c.ussd = nil, nil, nil
 	c.profiles = map[string][]string{}
 }
@@ -504,7 +521,7 @@ func (c *qqBotController) execute(ctx context.Context, config qqBotControlConfig
 	if text == "" {
 		return
 	}
-	c.useRecipient(config.OpenID)
+	defer c.finishCommand(c.useRecipient(config.OpenID))
 	word, rest := cutQQBotToken(text)
 	lower := strings.ToLower(word)
 	switch lower {
