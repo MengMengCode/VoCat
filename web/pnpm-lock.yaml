@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@fluentui/react-icons':
-        specifier: ^2.0.334
-        version: 2.0.337(react@19.2.8)
+        specifier: ^2.0.348
+        version: 2.0.348(react@19.2.8)
       '@fontsource-variable/geist':
         specifier: ^5.3.1
         version: 5.3.1
@@ -337,8 +337,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@fluentui/react-icons@2.0.337':
-    resolution: {integrity: sha512-0lhTfPAMnRaozExvwIB0fWb8Iluz6pvz2Xj6Jgfq9CYmMmdoIYRLCqxhxFGOw1ZHBIQWs6tRgH1zATrWcXlQMA==}
+  '@fluentui/react-icons@2.0.348':
+    resolution: {integrity: sha512-mSjR0jEWXXf9yp3pqFQ45ArCF8LiQlufOW06orZ2mZ4WS3qg+P/+P6tfYeP2MCy/NPN6LAwVoHAqziycN35GRw==}
     peerDependencies:
       react: '>=16.8.0 <20.0.0'
 
@@ -1264,7 +1264,7 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@fluentui/react-icons@2.0.337(react@19.2.8)':
+  '@fluentui/react-icons@2.0.348(react@19.2.8)':
     dependencies:
       '@griffel/react': 1.7.7(react@19.2.8)
       react: 19.2.8
