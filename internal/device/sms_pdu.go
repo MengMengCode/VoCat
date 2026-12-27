@@ -345,6 +345,13 @@ func concatUDH(reference byte, total, sequence int) []byte {
 	return []byte{0x05, 0x00, 0x03, reference, byte(total), byte(sequence)}
 }
 
+// ValidateSMSRecipient reports whether an SMS can be addressed to value. It
+// rejects alphanumeric sender names, which cannot receive replies.
+func ValidateSMSRecipient(value string) error {
+	_, err := normalizeSMSRecipient(value)
+	return err
+}
+
 func normalizeSMSRecipient(value string) (string, error) {
 	var result strings.Builder
 	for _, character := range strings.TrimSpace(value) {

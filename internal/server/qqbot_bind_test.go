@@ -38,6 +38,14 @@ type qqBotFakeGateway struct {
 	resumeClose websocket.StatusCode
 	// invalidSession 为真时网关在 Identify 后返回 op 9。
 	invalidSession bool
+	// connects 是建立过的连接数，heartbeats 是收到的心跳数。
+	connects   int
+	heartbeats int
+	// heartbeatInterval 是 Hello 中的心跳间隔（毫秒）；ignoreHeartbeats 为真时不确认心跳；
+	// silent 为真时连接后什么都不发。
+	heartbeatInterval int
+	ignoreHeartbeats  bool
+	silent            bool
 	// 扫码绑定：每个任务的密钥、轮询次数，以及决定轮询结果的函数。
 	qrKeys   map[string][]byte
 	qrTasks  int
@@ -48,7 +56,7 @@ type qqBotFakeGateway struct {
 func newQQBotFakeGateway(t *testing.T) *qqBotFakeGateway {
 	t.Helper()
 	gateway := &qqBotFakeGateway{
-		t: t, events: make(chan qqBotGatewayFrame, 4),
+		t: t, events: make(chan qqBotGatewayFrame, 4), heartbeatInterval: 5000,
 		qrKeys: map[string][]byte{}, qrPolls: map[string]int{},
 	}
 	gateway.server = httptest.NewServer(http.HandlerFunc(gateway.serve))
@@ -146,6 +154,7 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 	defer conn.CloseNow()
 	gateway.mu.Lock()
 	gateway.active++
+	gateway.connects++
 	gateway.mu.Unlock()
 	defer func() {
 		gateway.mu.Lock()
@@ -157,7 +166,11 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 		payload, _ := json.Marshal(frame)
 		_ = conn.Write(ctx, websocket.MessageText, payload)
 	}
-	send(qqBotGatewayFrame{Op: 10, D: json.RawMessage(`{"heartbeat_interval":20}`)})
+	if gateway.silent {
+		_, _, _ = conn.Read(ctx)
+		return
+	}
+	send(qqBotGatewayFrame{Op: 10, D: json.RawMessage(fmt.Sprintf(`{"heartbeat_interval":%d}`, gateway.heartbeatInterval))})
 	_, raw, err := conn.Read(ctx)
 	if err != nil {
 		return
@@ -194,8 +207,19 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 	go func() {
 		defer close(closed)
 		for {
-			if _, _, err := conn.Read(ctx); err != nil {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
 				return
+			}
+			var frame qqBotGatewayFrame
+			if json.Unmarshal(raw, &frame) != nil || frame.Op != 1 {
+				continue
+			}
+			gateway.mu.Lock()
+			gateway.heartbeats++
+			gateway.mu.Unlock()
+			if !gateway.ignoreHeartbeats {
+				send(qqBotGatewayFrame{Op: 11})
 			}
 		}
 	}()

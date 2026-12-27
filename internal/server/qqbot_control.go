@@ -30,6 +30,8 @@ const (
 	// 单条用户消息最多被动回复 5 次。
 	qqBotControlMaxReplies = 5
 	qqBotControlQueueSize  = 16
+	// 记住最近处理过的消息 ID，忽略平台重复投递的消息。
+	qqBotControlRecentMessages = 256
 	// /r 只回复这段时间内送达的最近一条短信。
 	qqBotSMSReplyTTL = 24 * time.Hour
 )
@@ -75,8 +77,10 @@ func qqBotControlEnabled(config map[string]any) bool {
 }
 
 // loadQQBotControlConfig 读取 QQ 机器人配置；通道未启用、未开启远程控制或尚未绑定接收方时 ok 为 false。
+// 读取不随 ctx 取消：断开会话时取消正在执行的查询会让 database/sql 丢弃数据库连接，
+// 新连接上没有 store.Open 设置的 PRAGMA（外键约束等）。
 func (s *Server) loadQQBotControlConfig(ctx context.Context) (qqBotControlConfig, bool, error) {
-	setting, err := s.store.NotificationSetting(ctx, "qqbot")
+	setting, err := s.store.NotificationSetting(context.WithoutCancel(ctx), "qqbot")
 	if errors.Is(err, store.ErrNotFound) {
 		return qqBotControlConfig{}, false, nil
 	}
@@ -156,6 +160,8 @@ type qqBotPendingAction struct {
 	ICCID     string
 	AID       string
 	CreatedAt time.Time
+	// 回复收到的短信时，Reply 为真，ICCID 是请求确认时启用的 SIM。
+	Reply bool
 }
 
 // qqBotInputState 记录分步输入：下一条普通消息作为该步骤的内容。
@@ -163,6 +169,7 @@ type qqBotInputState struct {
 	Kind      string // sms_phone、sms_text、at、ussd
 	DeviceID  string
 	Phone     string
+	Reply     *qqBotSMSReplyTarget // 回复收到的短信时非空
 	CreatedAt time.Time
 }
 
@@ -172,15 +179,23 @@ type qqBotUSSDSession struct {
 	DeviceID  string
 	SessionID string
 	CreatedAt time.Time
+	// CommandOnly 为真时只接受 /ussd_reply，普通消息不再自动发给网络：会话期间请求过确认，
+	// 用户可能只回复确认码，包括确认码过期、取消或用过之后。用 /ussd_reply 回复一次后恢复。
+	CommandOnly bool
 }
 
-// qqBotController 处理远程控制的连接和命令。只有一个授权用户，因此待确认操作、分步输入和 USSD 会话各保存一份。
+// qqBotController 处理远程控制的连接和命令。只有一个授权用户，因此待确认操作、分步输入和 USSD 会话各保存一份；
+// 绑定的接收方变化时全部丢弃。
 type qqBotController struct {
 	server *Server
 	now    func() time.Time
 	queue  chan qqBotIncoming
+	// recent 是最近处理过的消息 ID，从旧到新；只由命令协程使用。
+	recent []string
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// openID 是下列状态所属的接收方。
+	openID  string
 	pending *qqBotPendingAction
 	input   *qqBotInputState
 	ussd    *qqBotUSSDSession
@@ -422,8 +437,36 @@ func (c *qqBotController) handle(ctx context.Context, message qqBotIncoming) {
 	if !ok || message.OpenID != config.OpenID {
 		return
 	}
+	if !c.firstDelivery(message.ID) {
+		c.info("QQ bot control ignored a redelivered message")
+		return
+	}
 	reply := &qqBotReplier{controller: c, ctx: ctx, config: config, message: message}
 	c.execute(ctx, config, strings.TrimSpace(message.Content), reply.send)
+}
+
+// firstDelivery 记录消息 ID；最近处理过同一条消息时返回 false。
+func (c *qqBotController) firstDelivery(id string) bool {
+	if slices.Contains(c.recent, id) {
+		return false
+	}
+	if len(c.recent) >= qqBotControlRecentMessages {
+		c.recent = c.recent[1:]
+	}
+	c.recent = append(c.recent, id)
+	return true
+}
+
+// useRecipient 切换到当前绑定的接收方；接收方变化时丢弃上一个用户留下的状态。
+func (c *qqBotController) useRecipient(openID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.openID == openID {
+		return
+	}
+	c.openID = openID
+	c.pending, c.input, c.ussd = nil, nil, nil
+	c.profiles = map[string][]string{}
 }
 
 // qqBotActor 是审计日志中的操作者：只保留 openid 末尾几位。
@@ -458,6 +501,7 @@ func (c *qqBotController) execute(ctx context.Context, config qqBotControlConfig
 	if text == "" {
 		return
 	}
+	c.useRecipient(config.OpenID)
 	word, rest := cutQQBotToken(text)
 	lower := strings.ToLower(word)
 	switch lower {
@@ -481,6 +525,10 @@ func (c *qqBotController) execute(ctx context.Context, config qqBotControlConfig
 		case "帮助", "菜单", "help", "menu":
 			send(qqBotControlHelp)
 		default:
+			if c.ussdNeedsCommand() {
+				send("USSD 会话仍在等待回复。为避免误发确认码，请用 /ussd_reply <内容> 回复，或发送 /ussd_cancel 取消会话。")
+				return
+			}
 			send("发送 /help 查看可用命令。")
 		}
 		return
@@ -677,18 +725,58 @@ func (c *qqBotController) startSMS(ctx context.Context, config qqBotControlConfi
 		c.setInput(qqBotInputState{Kind: "sms_text", DeviceID: deviceID, Phone: phone})
 		send("请发送短信内容（发送「取消」放弃）。")
 	default:
-		c.proposeSMS(deviceID, phone, content, send)
+		c.proposeSMS(deviceID, phone, content, nil, send)
 	}
 }
 
-func (c *qqBotController) proposeSMS(deviceID, phone, content string, send func(string)) {
+// proposeSMS 请求确认发送短信；reply 非空表示回复收到的短信。
+func (c *qqBotController) proposeSMS(deviceID, phone, content string, reply *qqBotSMSReplyTarget, send func(string)) {
 	phone, content = strings.TrimSpace(phone), strings.TrimSpace(content)
 	if err := c.server.botValidateSMS(deviceID, phone, content); err != nil {
 		send("无法发送短信：" + err.Error())
 		return
 	}
-	c.propose(qqBotPendingAction{Kind: "sms", DeviceID: deviceID, Phone: phone, Text: content},
-		fmt.Sprintf("即将用 %s 向 %s 发送短信：\n%s", deviceID, phone, content), send)
+	action := qqBotPendingAction{Kind: "sms", DeviceID: deviceID, Phone: phone, Text: content}
+	summary := fmt.Sprintf("即将用 %s 向 %s 发送短信：\n%s", deviceID, phone, content)
+	if reply != nil {
+		active, warning, problem := c.replySIM(*reply)
+		if problem != "" {
+			send(problem)
+			return
+		}
+		action.Reply, action.ICCID = true, active
+		if warning != "" {
+			summary += "\n\n" + warning
+		}
+	}
+	c.propose(action, summary, send)
+}
+
+// activeICCID 返回设备当前启用的 SIM；未知时为空。
+func (c *qqBotController) activeICCID(deviceID string) (string, error) {
+	_, entry, _, err := c.server.botDevice(deviceID)
+	if err != nil {
+		return "", err
+	}
+	return smsIdentityFromSnapshot(entry.Snapshot).ICCID, nil
+}
+
+// replySIM 核对回复会从收到短信的 SIM 发出。已经换成另一张 SIM 时返回 problem，不能发送；
+// 任一方的 ICCID 未知时无法核对，返回 warning。
+func (c *qqBotController) replySIM(target qqBotSMSReplyTarget) (active, warning, problem string) {
+	active, err := c.activeICCID(target.DeviceID)
+	switch {
+	case err != nil:
+		return "", "", "无法发送短信：" + err.Error()
+	case target.ICCID == "" || active == "":
+		return active, "注意：无法确认这条短信由哪张 SIM 收到，回复会从当前启用的 SIM 发出。", ""
+	case !strings.EqualFold(target.ICCID, active):
+		return active, "", fmt.Sprintf(
+			"没有发送：收到这条短信的 SIM（ICCID …%s）当前未启用，回复会从另一张 SIM（…%s）发出。\n"+
+				"请先切换回原来的 SIM 再回复；要从当前 SIM 发送，请用 /sms %s %s <内容>。",
+			tailDigits(target.ICCID, 4), tailDigits(active, 4), target.DeviceID, target.Phone)
+	}
+	return active, "", ""
 }
 
 // replyToSMS 回复通知中带编号的短信；byTag 为 false 时回复最近一条送达的通知。
@@ -706,12 +794,12 @@ func (c *qqBotController) replyToSMS(ctx context.Context, config qqBotControlCon
 			return
 		}
 		if !ok {
-			send("找不到要回复的短信：编号无效或短信已删除。")
+			send("找不到要回复的短信：编号无效、短信已删除，或发件人不能接收回复。")
 			return
 		}
 		target = found
 	} else {
-		latest, ok := qqBotLatestSMS.get()
+		latest, ok := qqBotLatestSMS.get(config.OpenID)
 		if !ok {
 			send("没有最近 24 小时内可回复的短信。请用 #编号 <内容> 回复，编号见短信通知末尾。")
 			return
@@ -723,11 +811,15 @@ func (c *qqBotController) replyToSMS(ctx context.Context, config qqBotControlCon
 		return
 	}
 	if strings.TrimSpace(content) == "" {
-		c.setInput(qqBotInputState{Kind: "sms_text", DeviceID: target.DeviceID, Phone: target.Phone})
+		if _, _, problem := c.replySIM(target); problem != "" {
+			send(problem)
+			return
+		}
+		c.setInput(qqBotInputState{Kind: "sms_text", DeviceID: target.DeviceID, Phone: target.Phone, Reply: &target})
 		send("请发送回复 " + target.Phone + " 的短信内容（发送「取消」放弃）。")
 		return
 	}
-	c.proposeSMS(target.DeviceID, target.Phone, content, send)
+	c.proposeSMS(target.DeviceID, target.Phone, content, &target, send)
 }
 
 func (c *qqBotController) callAction(ctx context.Context, config qqBotControlConfig, args, action string, send func(string)) {
@@ -805,9 +897,26 @@ func (c *qqBotController) sendUSSDResult(deviceID string, result device.USSDResu
 		return
 	}
 	c.mu.Lock()
-	c.ussd = &qqBotUSSDSession{DeviceID: deviceID, SessionID: strings.TrimSpace(result.SessionID), CreatedAt: c.now()}
+	c.prune()
+	commandOnly := c.pending != nil
+	c.ussd = &qqBotUSSDSession{
+		DeviceID: deviceID, SessionID: strings.TrimSpace(result.SessionID),
+		CreatedAt: c.now(), CommandOnly: commandOnly,
+	}
 	c.mu.Unlock()
-	send(text + "\n\n网络正在等待输入：直接发送回复内容，或发送 /ussd_cancel 取消会话。")
+	how := "直接发送回复内容"
+	if commandOnly {
+		how = "用 /ussd_reply <内容> 回复"
+	}
+	send(text + "\n\n网络正在等待输入：" + how + "，或发送 /ussd_cancel 取消会话。")
+}
+
+// ussdNeedsCommand 报告是否有只接受 /ussd_reply 的 USSD 会话，且没有待确认的操作。
+func (c *qqBotController) ussdNeedsCommand() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.prune()
+	return c.pending == nil && c.ussd != nil && c.ussd.CommandOnly
 }
 
 // clearUSSD 丢弃设备上的 USSD 会话记录。
@@ -930,6 +1039,9 @@ func (c *qqBotController) propose(action qqBotPendingAction, summary string, sen
 	c.mu.Lock()
 	c.pending = &action
 	c.input = nil
+	if c.ussd != nil {
+		c.ussd.CommandOnly = true
+	}
 	c.mu.Unlock()
 	send(fmt.Sprintf("%s\n\n回复「确认 %s」执行，回复「取消」放弃。%d 分钟内有效。",
 		summary, action.Code, int(qqBotControlConfirmTTL/time.Minute)))
@@ -993,6 +1105,13 @@ func (c *qqBotController) confirm(ctx context.Context, config qqBotControlConfig
 		result, err := c.server.botExecuteESIMSwitch(ctx, action.DeviceID, action.ICCID, action.AID)
 		c.finish(ctx, config, "esim.switch", action.DeviceID, result, err, send)
 	case "sms":
+		if action.Reply {
+			// 请求确认之后 SIM 可能又切换过。
+			if active, err := c.activeICCID(action.DeviceID); err != nil || !strings.EqualFold(active, action.ICCID) {
+				send("没有发送：请求确认后设备的 SIM 已变化或无法读取，请重新回复。")
+				return
+			}
+		}
 		result, err := c.server.botExecuteSMS(ctx, action.DeviceID, action.Phone, action.Text)
 		c.finish(ctx, config, "sms.send", action.DeviceID, result, err, send)
 	case "at":
@@ -1034,11 +1153,10 @@ func (c *qqBotController) clearInput() {
 func (c *qqBotController) continueInput(ctx context.Context, config qqBotControlConfig, text string, send func(string)) bool {
 	c.mu.Lock()
 	c.prune()
-	input, hasUSSD, hasPending := c.input, c.ussd != nil, c.pending != nil
+	input, acceptsText := c.input, c.ussd != nil && !c.ussd.CommandOnly
 	c.mu.Unlock()
 	if input == nil {
-		// 有待确认的操作时不自动发给 USSD 会话：用户可能只回复了确认码。仍可用 /ussd_reply 回复。
-		if !hasUSSD || hasPending {
+		if !acceptsText {
 			return false
 		}
 		c.replyUSSD(ctx, config, text, send)
@@ -1055,7 +1173,7 @@ func (c *qqBotController) continueInput(ctx context.Context, config qqBotControl
 		send("请发送短信内容（发送「取消」放弃）。")
 	case "sms_text":
 		c.clearInput()
-		c.proposeSMS(state.DeviceID, state.Phone, text, send)
+		c.proposeSMS(state.DeviceID, state.Phone, text, state.Reply, send)
 	case "at":
 		c.clearInput()
 		c.proposeAT(state.DeviceID, text, send)
@@ -1072,10 +1190,11 @@ func (c *qqBotController) continueInput(ctx context.Context, config qqBotControl
 
 // 通知中的回复编号就是短信在数据库中的 ID：不会重复使用，重启后仍指向同一条短信。
 
-// qqBotSMSReplyTarget 是回复短信时使用的设备和收件号码。
+// qqBotSMSReplyTarget 是回复短信时使用的设备和收件号码，以及收到短信的 SIM（未知时为空）。
 type qqBotSMSReplyTarget struct {
 	DeviceID string
 	Phone    string
+	ICCID    string
 }
 
 // smsReplyTarget 按编号查找收到的短信；短信不存在或不能回复时返回 false。
@@ -1094,21 +1213,23 @@ func (c *qqBotController) smsReplyTarget(ctx context.Context, id int64) (qqBotSM
 	return target, ok, nil
 }
 
-// qqBotSMSReplyTargetOf 返回短信通知的回复对象；没有可用的发件号码时返回 false。
+// qqBotSMSReplyTargetOf 返回短信通知的回复对象；发件人不能接收回复时（没有号码、
+// 字母发件人或禁发的号码）返回 false。
 func qqBotSMSReplyTargetOf(message smsNotification) (qqBotSMSReplyTarget, bool) {
 	phone := strings.TrimSpace(message.Number)
-	if phone == "" || phone == "--" {
+	if device.ValidateSMSRecipient(phone) != nil {
 		return qqBotSMSReplyTarget{}, false
 	}
 	if blocked, _ := device.BlockedSMSDestination(phone); blocked {
 		return qqBotSMSReplyTarget{}, false
 	}
-	return qqBotSMSReplyTarget{DeviceID: message.DeviceID, Phone: phone}, true
+	return qqBotSMSReplyTarget{DeviceID: message.DeviceID, Phone: phone, ICCID: strings.TrimSpace(message.ICCID)}, true
 }
 
-// qqBotLatestSMSTarget 保存最近一条已送达的短信通知，供 /r 使用；只保存在内存中。
+// qqBotLatestSMSTarget 保存最近一条已送达的短信通知及其接收方，供 /r 使用；只保存在内存中。
 type qqBotLatestSMSTarget struct {
 	mu        sync.Mutex
+	openID    string
 	target    qqBotSMSReplyTarget
 	delivered time.Time
 	now       func() time.Time
@@ -1116,16 +1237,17 @@ type qqBotLatestSMSTarget struct {
 
 var qqBotLatestSMS = &qqBotLatestSMSTarget{now: time.Now}
 
-func (latest *qqBotLatestSMSTarget) set(target qqBotSMSReplyTarget) {
+func (latest *qqBotLatestSMSTarget) set(openID string, target qqBotSMSReplyTarget) {
 	latest.mu.Lock()
 	defer latest.mu.Unlock()
-	latest.target, latest.delivered = target, latest.now()
+	latest.openID, latest.target, latest.delivered = openID, target, latest.now()
 }
 
-func (latest *qqBotLatestSMSTarget) get() (qqBotSMSReplyTarget, bool) {
+// get 返回最近送达 openID 的短信；通知发给了其他接收方（换绑之前）时返回 false。
+func (latest *qqBotLatestSMSTarget) get(openID string) (qqBotSMSReplyTarget, bool) {
 	latest.mu.Lock()
 	defer latest.mu.Unlock()
-	if latest.delivered.IsZero() || latest.now().Sub(latest.delivered) > qqBotSMSReplyTTL {
+	if latest.delivered.IsZero() || latest.openID != openID || latest.now().Sub(latest.delivered) > qqBotSMSReplyTTL {
 		return qqBotSMSReplyTarget{}, false
 	}
 	return latest.target, true
@@ -1148,7 +1270,7 @@ func sendQQBotSMSNotification(ctx context.Context, config map[string]any, messag
 		return err
 	}
 	if repliable {
-		qqBotLatestSMS.set(target)
+		qqBotLatestSMS.set(strings.TrimSpace(configString(config, "target_openid")), target)
 	}
 	return nil
 }

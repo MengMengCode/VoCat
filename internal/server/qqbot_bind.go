@@ -839,6 +839,13 @@ type qqBotGatewayHandlers struct {
 // errQQBotGatewaySessionInvalid 表示网关拒绝了会话（op 9），需要丢弃可恢复的会话重新登录。
 var errQQBotGatewaySessionInvalid = errors.New("QQ bot gateway rejected the session; check that the bot can receive direct messages")
 
+// errQQBotGatewayUnresponsive 表示网关没有响应（未收到 Hello 或心跳确认）。网络半断开时读取不会自行返回，
+// 需要主动断开；会话本身没有被拒绝，重连时仍可 Resume。
+var errQQBotGatewayUnresponsive = errors.New("QQ bot gateway stopped responding")
+
+// qqBotGatewayHelloTimeout 是连接建立后等待 Hello 的最长时间；之后由心跳检查连接。
+var qqBotGatewayHelloTimeout = 30 * time.Second
+
 // qqBotGatewayResumable 报告连接断开后能否用 Resume 继续会话。按开放平台文档，关闭码 4008（发送过快）
 // 和 4009（连接过期）可以恢复；4006、4007、4900–4913 以及未列出的关闭码都要重新 Identify。
 // 没有收到关闭码的断线（网络中断等）也可以恢复。
@@ -851,7 +858,7 @@ func qqBotGatewayResumable(err error) bool {
 }
 
 // runQQBotGateway 登录一次网关并持续读取事件，直到 dispatch 返回 true（返回 nil）、
-// 连接断开、网关要求重连或 ctx 取消。resume 非空且带有会话时先尝试 Resume，
+// 连接断开或不再响应、网关要求重连或 ctx 取消。resume 非空且带有会话时先尝试 Resume，
 // 并在读取过程中更新其中的会话 ID 和序号；会话不能恢复时清空。
 // 调用方需要先通过 qqBotGateways 取得该 AppID 的连接名额；返回时连接已关闭。
 func runQQBotGateway(
@@ -881,22 +888,33 @@ func runQQBotGateway(
 	if resume != nil {
 		sequence.Store(resume.Sequence)
 	}
-	heartbeatDone := make(chan struct{})
-	defer close(heartbeatDone)
+	// connCtx 在返回时结束，或在网关没有响应时带着原因结束，使下面的读取返回。
+	connCtx, closeConn := context.WithCancelCause(ctx)
+	defer closeConn(nil)
+	helloTimer := time.AfterFunc(qqBotGatewayHelloTimeout, func() {
+		closeConn(fmt.Errorf("%w: no Hello received", errQQBotGatewayUnresponsive))
+	})
+	defer helloTimer.Stop()
+	// acknowledged 表示最近一次心跳已收到确认（op 11）。
+	var acknowledged atomic.Bool
+	acknowledged.Store(true)
 	write := func(value any) error {
 		payload, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		writeCtx, cancel := context.WithTimeout(connCtx, 10*time.Second)
 		defer cancel()
 		return conn.Write(writeCtx, websocket.MessageText, payload)
 	}
 	for {
-		_, raw, err := conn.Read(ctx)
+		_, raw, err := conn.Read(connCtx)
 		if err != nil {
 			if resume != nil && !qqBotGatewayResumable(err) {
 				*resume = qqBotGatewayResume{}
+			}
+			if cause := context.Cause(connCtx); errors.Is(cause, errQQBotGatewayUnresponsive) && websocket.CloseStatus(err) == -1 {
+				return cause
 			}
 			return fmt.Errorf("QQ bot gateway closed: %w", err)
 		}
@@ -912,6 +930,7 @@ func runQQBotGateway(
 		}
 		switch frame.Op {
 		case 10: // Hello
+			helloTimer.Stop()
 			var hello struct {
 				HeartbeatInterval int64 `json:"heartbeat_interval"`
 			}
@@ -934,16 +953,24 @@ func runQQBotGateway(
 					defer ticker.Stop()
 					for {
 						select {
-						case <-ctx.Done():
-							return
-						case <-heartbeatDone:
+						case <-connCtx.Done():
 							return
 						case <-ticker.C:
-							_ = write(map[string]any{"op": 1, "d": sequence.Load()})
+						}
+						// 上一次心跳到现在仍未确认，说明连接已经失效。
+						if !acknowledged.Swap(false) {
+							closeConn(fmt.Errorf("%w: heartbeat was not acknowledged", errQQBotGatewayUnresponsive))
+							return
+						}
+						if err := write(map[string]any{"op": 1, "d": sequence.Load()}); err != nil {
+							closeConn(fmt.Errorf("%w: send heartbeat: %w", errQQBotGatewayUnresponsive, err))
+							return
 						}
 					}
 				}()
 			}
+		case 11: // Heartbeat ACK
+			acknowledged.Store(true)
 		case 7: // Reconnect
 			return errors.New("QQ bot gateway requested a reconnect")
 		case 9: // Invalid Session：通常是令牌无效、会话过期或缺少事件权限。

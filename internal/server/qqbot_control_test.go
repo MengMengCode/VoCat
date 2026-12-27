@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"testing"
@@ -49,6 +50,14 @@ func useQQBotControlPollInterval(t *testing.T) {
 func startQQBotControlTest(t *testing.T) (*qqBotFakeGateway, settingsAPITest) {
 	t.Helper()
 	gateway := newQQBotFakeGateway(t)
+	api := startQQBotControlWith(t, gateway)
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return g.active == 1 && len(g.logins) >= 1 })
+	return gateway, api
+}
+
+// startQQBotControlWith 对已配置好的假网关启动远程控制，不等待连接就绪。
+func startQQBotControlWith(t *testing.T, gateway *qqBotFakeGateway) settingsAPITest {
+	t.Helper()
 	useQQBotControlPollInterval(t)
 	api := newSettingsAPITest(t)
 	saveQQBotControlSetting(t, api.database, nil)
@@ -58,8 +67,7 @@ func startQQBotControlTest(t *testing.T) (*qqBotFakeGateway, settingsAPITest) {
 		cancel()
 		api.server.StopQQBotBinding()
 	})
-	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return g.active == 1 && len(g.logins) >= 1 })
-	return gateway, api
+	return api
 }
 
 func waitQQBotGateway(t *testing.T, gateway *qqBotFakeGateway, done func(*qqBotFakeGateway) bool) {
@@ -139,6 +147,89 @@ func TestQQBotControlResumesAfterReconnect(t *testing.T) {
 }
 
 // 网关拒绝 Resume 时要重新 Identify，否则会一直重发同一个失效会话。
+// 会话断开时不能取消正在执行的配置查询，否则数据库连接会被丢弃。
+func TestQQBotControlConfigReadIgnoresCancellation(t *testing.T) {
+	api := newSettingsAPITest(t)
+	saveQQBotControlSetting(t, api.database, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if config, ok, err := api.server.loadQQBotControlConfig(ctx); err != nil || !ok || config.OpenID != qqBotControlTestOpenID {
+		t.Fatalf("config = %#v, %v, %v", config, ok, err)
+	}
+}
+
+// 网关不确认心跳说明连接已失效：主动断开，再用 Resume 恢复会话。
+func TestQQBotControlReconnectsWhenHeartbeatIsNotAcknowledged(t *testing.T) {
+	gateway := newQQBotFakeGateway(t)
+	gateway.heartbeatInterval, gateway.ignoreHeartbeats = 50, true
+	startQQBotControlWith(t, gateway)
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return len(g.logins) >= 2 })
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gateway.heartbeats == 0 || gateway.logins[0]["op"] != 2 || gateway.logins[1]["op"] != 6 {
+		t.Fatalf("heartbeats = %d, logins = %v, want Identify then Resume", gateway.heartbeats, gateway.logins)
+	}
+}
+
+func TestQQBotControlKeepsConnectionWhileHeartbeatsAreAcknowledged(t *testing.T) {
+	gateway := newQQBotFakeGateway(t)
+	gateway.heartbeatInterval = 300
+	startQQBotControlWith(t, gateway)
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return g.heartbeats >= 4 })
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gateway.connects != 1 || gateway.active != 1 {
+		t.Fatalf("connects = %d, active = %d after %d heartbeats", gateway.connects, gateway.active, gateway.heartbeats)
+	}
+}
+
+// 连接建立后收不到 Hello 时还没有心跳可以检查，超时后同样要重连。
+func TestQQBotControlReconnectsWithoutHello(t *testing.T) {
+	previous := qqBotGatewayHelloTimeout
+	qqBotGatewayHelloTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { qqBotGatewayHelloTimeout = previous })
+	gateway := newQQBotFakeGateway(t)
+	gateway.silent = true
+	startQQBotControlWith(t, gateway)
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return g.connects >= 2 })
+}
+
+// 平台重复投递同一条消息时只执行一次。
+func TestQQBotControlIgnoresRedeliveredMessages(t *testing.T) {
+	gateway, _ := startQQBotControlTest(t)
+	for _, id := range []string{"m1", "m1", "m2", "m1", "m2", "m3"} {
+		pushQQBotMessage(gateway, id, qqBotControlTestOpenID, "/help")
+	}
+	// 消息按顺序处理：m3 有回复时，前面的重复消息都已处理完。
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool {
+		return len(g.replies) > 0 && g.replies[len(g.replies)-1]["msg_id"] == "m3"
+	})
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	var ids []string
+	for _, reply := range gateway.replies {
+		ids = append(ids, fmt.Sprint(reply["msg_id"]))
+	}
+	if got := strings.Join(ids, ","); got != "m1,m2,m3" {
+		t.Fatalf("replied to %s, want each message once", got)
+	}
+}
+
+func TestQQBotControlRecentMessagesAreBounded(t *testing.T) {
+	controller := newQQBotController(&Server{})
+	for index := range qqBotControlRecentMessages + 10 {
+		if id := fmt.Sprint(index); !controller.firstDelivery(id) || controller.firstDelivery(id) {
+			t.Fatalf("message %s was not recognised as new, then repeated", id)
+		}
+	}
+	if len(controller.recent) != qqBotControlRecentMessages {
+		t.Fatalf("remembered %d messages", len(controller.recent))
+	}
+	if !controller.firstDelivery("0") || controller.firstDelivery(fmt.Sprint(qqBotControlRecentMessages)) {
+		t.Fatal("the oldest message should be forgotten and recent ones remembered")
+	}
+}
+
 func TestQQBotControlIdentifiesAfterResumeRejected(t *testing.T) {
 	for _, test := range []struct {
 		code websocket.StatusCode
@@ -356,10 +447,20 @@ func captureQQBotNotifications(t *testing.T) (sent *[]string, failure *error) {
 	return sent, failure
 }
 
+// qqBotControlNotifyConfig 是开启远程控制、发给测试用户的通知配置。
+func qqBotControlNotifyConfig() map[string]any {
+	return map[string]any{"control_enabled": true, "target_openid": qqBotControlTestOpenID}
+}
+
 func (test *qqBotControllerTest) saveSMS(t *testing.T, direction, peer, body string) store.SMSMessage {
 	t.Helper()
+	return test.saveSMSFromSIM(t, "", direction, peer, body)
+}
+
+func (test *qqBotControllerTest) saveSMSFromSIM(t *testing.T, iccid, direction, peer, body string) store.SMSMessage {
+	t.Helper()
 	message, err := test.controller.server.store.SaveSMSMessage(context.Background(), store.SMSMessage{
-		DeviceID: "EC20", Peer: peer, Direction: direction, Body: body, Timestamp: time.Now().UTC(),
+		DeviceID: "EC20", ICCID: iccid, Peer: peer, Direction: direction, Body: body, Timestamp: time.Now().UTC(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +478,7 @@ func TestQQBotControlRepliesToTaggedSMS(t *testing.T) {
 	useQQBotLatestSMS(t)
 	sent, _ := captureQQBotNotifications(t)
 	test := newQQBotControllerTest(t, fakeDeviceController{})
-	enabled := map[string]any{"control_enabled": true}
+	enabled := qqBotControlNotifyConfig()
 	first := test.saveSMS(t, "inbound", "10086", "余额 10 元")
 	second := test.saveSMS(t, "inbound", "10010", "流量 1 GB")
 	outbound := test.saveSMS(t, "outbound", "10000", "查询")
@@ -425,7 +526,7 @@ func TestQQBotControlReplySendsNumericText(t *testing.T) {
 	useQQBotLatestSMS(t)
 	captureQQBotNotifications(t)
 	test := newQQBotControllerTest(t, fakeDeviceController{})
-	enabled := map[string]any{"control_enabled": true}
+	enabled := qqBotControlNotifyConfig()
 	first := test.saveSMS(t, "inbound", "10086", "a")
 	for _, message := range []store.SMSMessage{first, test.saveSMS(t, "inbound", "10010", "b")} {
 		if err := test.notify(message, enabled); err != nil {
@@ -446,7 +547,7 @@ func TestQQBotControlSMSTagSurvivesRestart(t *testing.T) {
 	useQQBotLatestSMS(t)
 	sent, _ := captureQQBotNotifications(t)
 	test := newQQBotControllerTest(t, fakeDeviceController{})
-	enabled := map[string]any{"control_enabled": true}
+	enabled := qqBotControlNotifyConfig()
 	old := test.saveSMS(t, "inbound", "10086", "旧短信")
 	if err := test.notify(old, enabled); err != nil {
 		t.Fatal(err)
@@ -485,7 +586,7 @@ func TestQQBotControlReplyIgnoresUndeliveredNotification(t *testing.T) {
 	useQQBotLatestSMS(t)
 	_, failure := captureQQBotNotifications(t)
 	test := newQQBotControllerTest(t, fakeDeviceController{})
-	enabled := map[string]any{"control_enabled": true}
+	enabled := qqBotControlNotifyConfig()
 	if err := test.notify(test.saveSMS(t, "inbound", "10086", "a"), enabled); err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +614,7 @@ func TestQQBotSMSNotificationKeepsTagWhenTruncated(t *testing.T) {
 	test := newQQBotControllerTest(t, fakeDeviceController{})
 	for _, length := range []int{1, 1800, 1950, 2000, 5000} {
 		message := test.saveSMS(t, "inbound", "10086", strings.Repeat("字", length))
-		if err := test.notify(message, map[string]any{"control_enabled": true}); err != nil {
+		if err := test.notify(message, qqBotControlNotifyConfig()); err != nil {
 			t.Fatal(err)
 		}
 		content := (*sent)[len(*sent)-1]
@@ -529,18 +630,236 @@ func TestQQBotSMSNotificationKeepsTagWhenTruncated(t *testing.T) {
 	}
 }
 
+// 字母发件人不能接收回复：通知不附编号，按编号或 /sms 发送时也在请求确认之前拒绝。
+func TestQQBotControlRejectsUnreachableRecipients(t *testing.T) {
+	useQQBotLatestSMS(t)
+	sent, _ := captureQQBotNotifications(t)
+	test := newQQBotControllerTest(t, fakeDeviceController{})
+	for _, sender := range []string{"Google", "Bank24", "+8613800000000"} {
+		message := test.saveSMS(t, "inbound", sender, "code 1234")
+		if err := test.notify(message, qqBotControlNotifyConfig()); err != nil {
+			t.Fatal(err)
+		}
+		if content := (*sent)[len(*sent)-1]; strings.Contains(content, "即可回信") {
+			t.Fatalf("%s notification has a reply hint: %q", sender, content)
+		}
+		if replies := test.send(t, fmt.Sprintf("#%d hi", message.ID)); !strings.Contains(replies[0], "找不到要回复的短信") {
+			t.Fatalf("reply to %s = %q", sender, replies)
+		}
+		if replies := test.send(t, "/sms "+sender+" hi"); !strings.HasPrefix(replies[0], "无法发送短信：") {
+			t.Fatalf("/sms %s = %q", sender, replies)
+		}
+	}
+	if replies := test.send(t, "/r hi"); !strings.Contains(replies[0], "没有最近 24 小时内可回复的短信") {
+		t.Fatalf("/r = %q", replies)
+	}
+	if test.controller.pending != nil {
+		t.Fatalf("pending = %#v", test.controller.pending)
+	}
+}
+
+const (
+	qqBotTestSIM      = "8901000000000001111"
+	qqBotTestOtherSIM = "8901000000000002222"
+)
+
+// qqBotSMSDevices 的 *iccid 是当前启用的 SIM，*sent 记录发出的短信。
+type qqBotSMSDevices struct {
+	fakeDeviceController
+	iccid *string
+	sent  *[]string
+}
+
+func (devices qqBotSMSDevices) Get(id string) (device.Device, error) {
+	entry, err := devices.fakeDeviceController.Get(id)
+	entry.Snapshot = &device.Snapshot{ICCID: *devices.iccid}
+	return entry, err
+}
+
+func (devices qqBotSMSDevices) SendSMS(_ context.Context, _, to, text string) (device.SMSSendResult, error) {
+	*devices.sent = append(*devices.sent, to+":"+text)
+	return device.SMSSendResult{To: to, PartsTotal: 1, PartsAttempted: 1, PartsAccepted: 1, AllPartsAccepted: true, AcceptedByModem: true, SubmittedAt: time.Now()}, nil
+}
+
+func startQQBotSMSReplyTest(t *testing.T) (*qqBotControllerTest, qqBotSMSDevices) {
+	t.Helper()
+	useQQBotLatestSMS(t)
+	captureQQBotNotifications(t)
+	test := newQQBotControllerTest(t, fakeDeviceController{})
+	active := qqBotTestSIM
+	devices := qqBotSMSDevices{
+		fakeDeviceController: test.controller.server.devices.(fakeDeviceController),
+		iccid:                &active, sent: new([]string),
+	}
+	test.controller.server.devices = devices
+	test.controller.server.maxRequestBodyBytes = 1 << 20
+	test.controller.server.logger = slog.New(slog.DiscardHandler)
+	return test, devices
+}
+
+// 收到短信之后换了 SIM，回复不能从另一个号码发出。
+func TestQQBotControlRepliesOnlyFromReceivingSIM(t *testing.T) {
+	test, devices := startQQBotSMSReplyTest(t)
+	message := test.saveSMSFromSIM(t, qqBotTestSIM, "inbound", "10086", "a")
+	if err := test.notify(message, qqBotControlNotifyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	tag := fmt.Sprintf("#%d", message.ID)
+
+	*devices.iccid = qqBotTestOtherSIM
+	for _, command := range []string{tag + " 好", tag, "/r 好", "/r"} {
+		replies := test.send(t, command)
+		if len(replies) != 1 || !strings.Contains(replies[0], "没有发送") ||
+			!strings.Contains(replies[0], "…1111") || !strings.Contains(replies[0], "…2222") {
+			t.Fatalf("%q on another SIM = %q", command, replies)
+		}
+	}
+	if test.controller.pending != nil || test.controller.input != nil {
+		t.Fatal("a refused reply left something to confirm or continue")
+	}
+	// 用户明确用 /sms 从当前 SIM 发送时不受影响。
+	if prompt := test.send(t, "/sms 10086 好"); strings.Contains(prompt[0], "注意") {
+		t.Fatalf("/sms prompt = %q", prompt)
+	}
+	test.send(t, "取消")
+
+	*devices.iccid = qqBotTestSIM
+	for _, command := range []string{tag + " 好", "/r 好"} {
+		prompt := test.send(t, command)
+		if strings.Contains(prompt[0], "注意") {
+			t.Fatalf("%q prompt = %q", command, prompt)
+		}
+		if replies := test.send(t, "确认 "+qqBotConfirmCode(t, prompt)); !strings.HasPrefix(replies[0], "✅") {
+			t.Fatalf("%q confirm = %q", command, replies)
+		}
+	}
+	if got := strings.Join(*devices.sent, ","); got != "10086:好,10086:好" {
+		t.Fatalf("sent = %q", got)
+	}
+}
+
+// 请求内容或确认期间切换了 SIM，也不能发出。
+func TestQQBotControlReplyRechecksSIM(t *testing.T) {
+	test, devices := startQQBotSMSReplyTest(t)
+	message := test.saveSMSFromSIM(t, qqBotTestSIM, "inbound", "10086", "a")
+	tag := fmt.Sprintf("#%d", message.ID)
+
+	code := qqBotConfirmCode(t, test.send(t, tag+" 好"))
+	*devices.iccid = qqBotTestOtherSIM
+	if replies := test.send(t, "确认 "+code); !strings.Contains(replies[0], "SIM 已变化") {
+		t.Fatalf("confirm after switching = %q", replies)
+	}
+
+	*devices.iccid = qqBotTestSIM
+	if replies := test.send(t, tag); !strings.Contains(replies[0], "请发送回复 10086 的短信内容") {
+		t.Fatalf("step = %q", replies)
+	}
+	*devices.iccid = qqBotTestOtherSIM
+	if replies := test.send(t, "好"); !strings.Contains(replies[0], "没有发送") {
+		t.Fatalf("content after switching = %q", replies)
+	}
+	if len(*devices.sent) != 0 {
+		t.Fatalf("sent = %q", *devices.sent)
+	}
+}
+
+// 不知道是哪张 SIM 收到、或读不到当前 SIM 时无法核对，在确认提示中说明。
+func TestQQBotControlReplyWarnsWhenSIMIsUnknown(t *testing.T) {
+	for name, test := range map[string]struct{ received, active string }{
+		"message": {"", qqBotTestSIM},
+		"device":  {qqBotTestSIM, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			control, devices := startQQBotSMSReplyTest(t)
+			message := control.saveSMSFromSIM(t, test.received, "inbound", "10086", "a")
+			*devices.iccid = test.active
+			prompt := control.send(t, fmt.Sprintf("#%d 好", message.ID))
+			if !strings.Contains(prompt[0], "无法确认这条短信由哪张 SIM 收到") {
+				t.Fatalf("prompt = %q", prompt)
+			}
+			control.send(t, "确认 "+qqBotConfirmCode(t, prompt))
+			if len(*devices.sent) != 1 {
+				t.Fatalf("sent = %q", *devices.sent)
+			}
+		})
+	}
+}
+
+// 换绑后新用户不能接着上一个用户的操作继续，上一个用户的短信也不是 /r 的回复对象。
+func TestQQBotControlRebindDropsPreviousUserState(t *testing.T) {
+	const newUser = "user-openid-2"
+	t.Run("ussd", func(t *testing.T) {
+		test, devices := startQQBotUSSDTest(t)
+		test.config.OpenID = newUser
+		if replies := test.send(t, "1"); !strings.Contains(replies[0], "/help") {
+			t.Fatalf("plain text = %q", replies)
+		}
+		if replies := test.send(t, "/ussd_reply 1"); !strings.Contains(replies[0], "没有等待回复") {
+			t.Fatalf("ussd_reply = %q", replies)
+		}
+		if len(*devices.inputs) != 0 {
+			t.Fatalf("USSD inputs = %q", *devices.inputs)
+		}
+	})
+	t.Run("pending", func(t *testing.T) {
+		test, devices := startQQBotSMSReplyTest(t)
+		code := qqBotConfirmCode(t, test.send(t, "/sms 10086 hi"))
+		test.config.OpenID = newUser
+		if replies := test.send(t, "确认 "+code); !strings.Contains(replies[0], "没有待确认的操作") || len(*devices.sent) != 0 {
+			t.Fatalf("confirm = %q, sent = %q", replies, *devices.sent)
+		}
+	})
+	t.Run("input", func(t *testing.T) {
+		test := newQQBotControllerTest(t, fakeDeviceController{})
+		test.send(t, "/sms 10086")
+		test.config.OpenID = newUser
+		if replies := test.send(t, "hello"); !strings.Contains(replies[0], "/help") || test.controller.pending != nil {
+			t.Fatalf("plain text = %q", replies)
+		}
+	})
+	t.Run("latest SMS", func(t *testing.T) {
+		test, _ := startQQBotSMSReplyTest(t)
+		message := test.saveSMSFromSIM(t, qqBotTestSIM, "inbound", "10086", "a")
+		if err := test.notify(message, qqBotControlNotifyConfig()); err != nil {
+			t.Fatal(err)
+		}
+		test.config.OpenID = newUser
+		if replies := test.send(t, "/r hello"); !strings.Contains(replies[0], "没有最近 24 小时内可回复的短信") {
+			t.Fatalf("/r = %q", replies)
+		}
+		config := qqBotControlNotifyConfig()
+		config["target_openid"] = newUser
+		if err := test.notify(message, config); err != nil {
+			t.Fatal(err)
+		}
+		qqBotConfirmCode(t, test.send(t, "/r hello"))
+	})
+	t.Run("profile list", func(t *testing.T) {
+		test := newQQBotControllerTest(t, fakeDeviceController{})
+		test.send(t, "/help")
+		test.controller.profiles["EC20"] = []string{qqBotTestSIM}
+		test.config.OpenID = newUser
+		if replies := test.send(t, "/switch 1"); !strings.Contains(replies[0], "序号无效") {
+			t.Fatalf("/switch = %q", replies)
+		}
+	})
+}
+
 func TestQQBotLatestSMSExpires(t *testing.T) {
 	now := time.Now()
 	latest := &qqBotLatestSMSTarget{now: func() time.Time { return now }}
-	if _, ok := latest.get(); ok {
+	if _, ok := latest.get(qqBotControlTestOpenID); ok {
 		t.Fatal("empty target found")
 	}
-	latest.set(qqBotSMSReplyTarget{DeviceID: "EC20", Phone: "10086"})
-	if target, ok := latest.get(); !ok || target.Phone != "10086" {
+	latest.set(qqBotControlTestOpenID, qqBotSMSReplyTarget{DeviceID: "EC20", Phone: "10086"})
+	if target, ok := latest.get(qqBotControlTestOpenID); !ok || target.Phone != "10086" {
 		t.Fatalf("target = %#v, %v", target, ok)
 	}
+	if _, ok := latest.get("someone-else"); ok {
+		t.Fatal("another recipient got the target")
+	}
 	now = now.Add(qqBotSMSReplyTTL + time.Minute)
-	if _, ok := latest.get(); ok {
+	if _, ok := latest.get(qqBotControlTestOpenID); ok {
 		t.Fatal("expired target still found")
 	}
 }
@@ -646,6 +965,51 @@ func TestQQBotControlDoesNotSendConfirmCodeToUSSD(t *testing.T) {
 	test, devices := startQQBotUSSDTest(t)
 	code := qqBotConfirmCode(t, test.send(t, "/sms 10086 hi"))
 	if replies := test.send(t, code); !strings.Contains(replies[0], "/help") || len(*devices.inputs) != 0 {
+		t.Fatalf("replies = %q, USSD inputs = %q", replies, *devices.inputs)
+	}
+}
+
+// 确认码过期、取消或用过之后，单独回复它（或输错）同样不能发给 USSD 网络；/ussd_reply 仍可用。
+func TestQQBotControlDoesNotSendStaleConfirmCodeToUSSD(t *testing.T) {
+	for name, finish := range map[string]func(*testing.T, *qqBotControllerTest, string){
+		"expired": func(_ *testing.T, test *qqBotControllerTest, _ string) {
+			test.now = test.now.Add(qqBotControlConfirmTTL + time.Second)
+		},
+		"canceled": func(t *testing.T, test *qqBotControllerTest, _ string) { test.send(t, "取消") },
+		"used":     func(t *testing.T, test *qqBotControllerTest, code string) { test.send(t, "确认 "+code) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			test, devices := startQQBotUSSDTest(t)
+			code := qqBotConfirmCode(t, test.send(t, "/at AT+CSQ"))
+			finish(t, test, code)
+			for _, text := range []string{code, "确认" + code, "1"} {
+				if replies := test.send(t, text); !strings.Contains(replies[0], "/ussd_reply") {
+					t.Fatalf("%q replies = %q", text, replies)
+				}
+			}
+			if len(*devices.inputs) != 0 {
+				t.Fatalf("USSD inputs = %q", *devices.inputs)
+			}
+			// 明确回复一次后，普通消息恢复为 USSD 输入。
+			test.send(t, "/ussd_reply 1")
+			test.send(t, "2")
+			if got := strings.Join(*devices.inputs, ","); got != "1,2" {
+				t.Fatalf("USSD inputs = %q", got)
+			}
+		})
+	}
+}
+
+// 先请求确认、再发起 USSD 时也一样。
+func TestQQBotControlUSSDStartedWhileConfirming(t *testing.T) {
+	test, devices := startQQBotUSSDTest(t)
+	test.send(t, "取消")
+	code := qqBotConfirmCode(t, test.send(t, "/at AT+CSQ"))
+	if replies := test.send(t, "/ussd *100#"); !strings.Contains(replies[0], "用 /ussd_reply <内容> 回复") {
+		t.Fatalf("ussd replies = %q", replies)
+	}
+	test.now = test.now.Add(qqBotControlConfirmTTL + time.Second)
+	if replies := test.send(t, code); !strings.Contains(replies[0], "/ussd_reply") || len(*devices.inputs) != 0 {
 		t.Fatalf("replies = %q, USSD inputs = %q", replies, *devices.inputs)
 	}
 }

@@ -240,7 +240,9 @@ func (s *Server) botValidateSMS(deviceID, phone, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("短信内容不能为空")
 	}
-	return nil
+	// 与 handleSMSSend 使用同一套收件人和编码校验。
+	_, err := device.PrepareSMSSubmitTPDUs(phone, text)
+	return err
 }
 
 // botESIMInventory 读取设备上所有 eUICC 及其 Profile。
