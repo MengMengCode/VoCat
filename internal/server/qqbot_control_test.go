@@ -668,6 +668,8 @@ type qqBotSMSDevices struct {
 	fakeDeviceController
 	iccid *string
 	sent  *[]string
+	// sending 在发出短信时调用。
+	sending func()
 }
 
 func (devices qqBotSMSDevices) Get(id string) (device.Device, error) {
@@ -677,6 +679,9 @@ func (devices qqBotSMSDevices) Get(id string) (device.Device, error) {
 }
 
 func (devices qqBotSMSDevices) SendSMS(_ context.Context, _, to, text string) (device.SMSSendResult, error) {
+	if devices.sending != nil {
+		devices.sending()
+	}
 	*devices.sent = append(*devices.sent, to+":"+text)
 	return device.SMSSendResult{To: to, PartsTotal: 1, PartsAttempted: 1, PartsAccepted: 1, AllPartsAccepted: true, AcceptedByModem: true, SubmittedAt: time.Now()}, nil
 }
@@ -763,6 +768,47 @@ func TestQQBotControlReplyRechecksSIM(t *testing.T) {
 	}
 }
 
+// 核对 SIM 和发送之间不能插入 Profile 切换：切换进行时等待，发送时不允许开始切换。
+func TestQQBotControlReplyExcludesProfileSwitch(t *testing.T) {
+	test, devices := startQQBotSMSReplyTest(t)
+	server := test.controller.server
+	message := test.saveSMSFromSIM(t, qqBotTestSIM, "inbound", "10086", "a")
+	tag := fmt.Sprintf("#%d", message.ID)
+
+	code := qqBotConfirmCode(t, test.send(t, tag+" 好"))
+	server.smsSyncMu.Lock() // 切换期间一直持有
+	confirmed := make(chan []string, 1)
+	go func() { confirmed <- test.send(t, "确认 "+code) }()
+	select {
+	case replies := <-confirmed:
+		server.smsSyncMu.Unlock()
+		t.Fatalf("confirmed during a profile switch: %q, sent = %q", replies, *devices.sent)
+	case <-time.After(100 * time.Millisecond):
+	}
+	*devices.iccid = qqBotTestOtherSIM
+	server.smsSyncMu.Unlock()
+	if replies := <-confirmed; !strings.Contains(replies[0], "SIM 已变化") || len(*devices.sent) != 0 {
+		t.Fatalf("after the switch = %q, sent = %q", replies, *devices.sent)
+	}
+
+	*devices.iccid = qqBotTestSIM
+	locked := false
+	devices.sending = func() {
+		if locked = !server.smsSyncMu.TryLock(); !locked {
+			server.smsSyncMu.Unlock()
+		}
+	}
+	server.devices = devices
+	test.send(t, "确认 "+qqBotConfirmCode(t, test.send(t, tag+" 好")))
+	if len(*devices.sent) != 1 || !locked {
+		t.Fatalf("sent = %q, profile switch excluded = %v", *devices.sent, locked)
+	}
+	if !server.smsSyncMu.TryLock() {
+		t.Fatal("the profile switch lock was not released")
+	}
+	server.smsSyncMu.Unlock()
+}
+
 // 不知道是哪张 SIM 收到、或读不到当前 SIM 时无法核对，在确认提示中说明。
 func TestQQBotControlReplyWarnsWhenSIMIsUnknown(t *testing.T) {
 	for name, test := range map[string]struct{ received, active string }{
@@ -843,6 +889,57 @@ func TestQQBotControlRebindDropsPreviousUserState(t *testing.T) {
 			t.Fatalf("/switch = %q", replies)
 		}
 	})
+}
+
+// 换绑、关闭远程控制后即使没有新消息也要丢弃状态：恢复原来的绑定时，旧的确认码不能再用。
+func TestQQBotControlForgetsStateWhenBindingChanges(t *testing.T) {
+	for name, test := range map[string]struct {
+		change    map[string]any
+		recipient string
+	}{
+		"rebound":  {map[string]any{"target_openid": "user-openid-2"}, "user-openid-2"},
+		"disabled": {map[string]any{"control_enabled": false}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			newQQBotFakeGateway(t)
+			useQQBotControlPollInterval(t)
+			api := newSettingsAPITest(t)
+			saveQQBotControlSetting(t, api.database, nil)
+			controller := newQQBotController(api.server)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); controller.run(ctx) }()
+			t.Cleanup(func() { cancel(); <-done })
+			waitRecipient := func(want string) {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					controller.mu.Lock()
+					got := controller.openID
+					controller.mu.Unlock()
+					if got == want {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("recipient = %q, want %q", got, want)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			waitRecipient(qqBotControlTestOpenID)
+			controller.propose(qqBotPendingAction{Kind: "at", DeviceID: "EC20", Text: "AT"}, "", func(string) {})
+
+			saveQQBotControlSetting(t, api.database, test.change)
+			waitRecipient(test.recipient)
+			saveQQBotControlSetting(t, api.database, nil)
+			waitRecipient(qqBotControlTestOpenID)
+			controller.mu.Lock()
+			defer controller.mu.Unlock()
+			if controller.pending != nil {
+				t.Fatalf("pending = %#v", controller.pending)
+			}
+		})
+	}
 }
 
 func TestQQBotLatestSMSExpires(t *testing.T) {

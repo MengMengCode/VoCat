@@ -250,6 +250,9 @@ func (c *qqBotController) run(ctx context.Context) {
 			c.warn("load QQ bot control configuration", "error", err)
 			continue
 		}
+		// 解绑、关闭远程控制或换绑后立即丢弃原用户的状态；不能等新用户发来消息，否则绑回原用户时旧操作仍可确认。
+		// 不可用时 config.OpenID 为空。
+		c.useRecipient(config.OpenID)
 		if !ok || c.server.qqBotBindActive() {
 			resume, resumeKey, failures = qqBotGatewayResume{}, "", 0
 			continue
@@ -752,19 +755,10 @@ func (c *qqBotController) proposeSMS(deviceID, phone, content string, reply *qqB
 	c.propose(action, summary, send)
 }
 
-// activeICCID 返回设备当前启用的 SIM；未知时为空。
-func (c *qqBotController) activeICCID(deviceID string) (string, error) {
-	_, entry, _, err := c.server.botDevice(deviceID)
-	if err != nil {
-		return "", err
-	}
-	return smsIdentityFromSnapshot(entry.Snapshot).ICCID, nil
-}
-
 // replySIM 核对回复会从收到短信的 SIM 发出。已经换成另一张 SIM 时返回 problem，不能发送；
 // 任一方的 ICCID 未知时无法核对，返回 warning。
 func (c *qqBotController) replySIM(target qqBotSMSReplyTarget) (active, warning, problem string) {
-	active, err := c.activeICCID(target.DeviceID)
+	active, err := c.server.botActiveICCID(target.DeviceID)
 	switch {
 	case err != nil:
 		return "", "", "无法发送短信：" + err.Error()
@@ -1105,14 +1099,13 @@ func (c *qqBotController) confirm(ctx context.Context, config qqBotControlConfig
 		result, err := c.server.botExecuteESIMSwitch(ctx, action.DeviceID, action.ICCID, action.AID)
 		c.finish(ctx, config, "esim.switch", action.DeviceID, result, err, send)
 	case "sms":
+		var result string
+		var err error
 		if action.Reply {
-			// 请求确认之后 SIM 可能又切换过。
-			if active, err := c.activeICCID(action.DeviceID); err != nil || !strings.EqualFold(active, action.ICCID) {
-				send("没有发送：请求确认后设备的 SIM 已变化或无法读取，请重新回复。")
-				return
-			}
+			result, err = c.server.botExecuteSMSFromSIM(ctx, action.DeviceID, action.ICCID, action.Phone, action.Text)
+		} else {
+			result, err = c.server.botExecuteSMS(ctx, action.DeviceID, action.Phone, action.Text)
 		}
-		result, err := c.server.botExecuteSMS(ctx, action.DeviceID, action.Phone, action.Text)
 		c.finish(ctx, config, "sms.send", action.DeviceID, result, err, send)
 	case "at":
 		result, err := c.server.botExecuteAT(ctx, action.DeviceID, action.Text)

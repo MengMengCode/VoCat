@@ -229,6 +229,32 @@ func (s *Server) botExecuteSMS(ctx context.Context, deviceID, phone, text string
 	return fmt.Sprintf("短信已提交。\n通道：%v\n结果：%v\n送达确认：%v", response.Data["transport"], response.Data["outcome"], response.Data["delivery_confirmed"]), nil
 }
 
+// botActiveICCID 返回设备当前启用的 SIM；未知时为空。
+func (s *Server) botActiveICCID(deviceID string) (string, error) {
+	_, entry, _, err := s.botDevice(deviceID)
+	if err != nil {
+		return "", err
+	}
+	return smsIdentityFromSnapshot(entry.Snapshot).ICCID, nil
+}
+
+// botExecuteSMSFromSIM 只在 iccid 仍是当前启用的 SIM 时发送短信。核对和发送期间持有 Profile 切换使用的锁，
+// 切换不会在两者之间完成。
+func (s *Server) botExecuteSMSFromSIM(ctx context.Context, deviceID, iccid, phone, text string) (string, error) {
+	if err := lockProfileTransition(ctx, &s.smsSyncMu); err != nil {
+		return "", err
+	}
+	defer s.smsSyncMu.Unlock()
+	active, err := s.botActiveICCID(deviceID)
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(active, iccid) {
+		return "", errors.New("请求确认后设备的 SIM 已变化，短信没有发送，请重新回复")
+	}
+	return s.botExecuteSMS(ctx, deviceID, phone, text)
+}
+
 // botValidateSMS 在请求确认前检查设备、收件人和内容，避免确认后才发现无法发送。
 func (s *Server) botValidateSMS(deviceID, phone, text string) error {
 	if _, _, _, err := s.botDevice(deviceID); err != nil {
