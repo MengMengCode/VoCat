@@ -169,7 +169,7 @@ type qqBotInputState struct {
 	Kind      string // sms_phone、sms_text、at、ussd
 	DeviceID  string
 	Phone     string
-	Reply     *qqBotSMSReplyTarget // 回复收到的短信时非空
+	Reply     *botSMSReplyTarget // 回复收到的短信时非空
 	CreatedAt time.Time
 }
 
@@ -770,7 +770,7 @@ func (c *qqBotController) startSMS(ctx context.Context, config qqBotControlConfi
 }
 
 // proposeSMS 请求确认发送短信；reply 非空表示回复收到的短信。
-func (c *qqBotController) proposeSMS(deviceID, phone, content string, reply *qqBotSMSReplyTarget, send func(string)) {
+func (c *qqBotController) proposeSMS(deviceID, phone, content string, reply *botSMSReplyTarget, send func(string)) {
 	phone, content = strings.TrimSpace(phone), strings.TrimSpace(content)
 	if err := c.server.botValidateSMS(deviceID, phone, content); err != nil {
 		send("无法发送短信：" + err.Error())
@@ -779,7 +779,7 @@ func (c *qqBotController) proposeSMS(deviceID, phone, content string, reply *qqB
 	action := qqBotPendingAction{Kind: "sms", DeviceID: deviceID, Phone: phone, Text: content}
 	summary := fmt.Sprintf("即将用 %s 向 %s 发送短信：\n%s", deviceID, phone, content)
 	if reply != nil {
-		active, warning, problem := c.replySIM(*reply)
+		active, warning, problem := c.server.botReplySIM(*reply)
 		if problem != "" {
 			send(problem)
 			return
@@ -792,27 +792,9 @@ func (c *qqBotController) proposeSMS(deviceID, phone, content string, reply *qqB
 	c.propose(action, summary, send)
 }
 
-// replySIM 核对回复会从收到短信的 SIM 发出。已经换成另一张 SIM 时返回 problem，不能发送；
-// 任一方的 ICCID 未知时无法核对，返回 warning。
-func (c *qqBotController) replySIM(target qqBotSMSReplyTarget) (active, warning, problem string) {
-	active, err := c.server.botActiveICCID(target.DeviceID)
-	switch {
-	case err != nil:
-		return "", "", "无法发送短信：" + err.Error()
-	case target.ICCID == "" || active == "":
-		return active, "注意：无法确认这条短信由哪张 SIM 收到，回复会从当前启用的 SIM 发出。", ""
-	case !strings.EqualFold(target.ICCID, active):
-		return active, "", fmt.Sprintf(
-			"没有发送：收到这条短信的 SIM（ICCID …%s）当前未启用，回复会从另一张 SIM（…%s）发出。\n"+
-				"请先切换回原来的 SIM 再回复；要从当前 SIM 发送，请用 /sms %s %s <内容>。",
-			tailDigits(target.ICCID, 4), tailDigits(active, 4), target.DeviceID, target.Phone)
-	}
-	return active, "", ""
-}
-
 // replyToSMS 回复通知中带编号的短信；byTag 为 false 时回复最近一条送达的通知。
 func (c *qqBotController) replyToSMS(ctx context.Context, config qqBotControlConfig, tag, content string, byTag bool, send func(string)) {
-	var target qqBotSMSReplyTarget
+	var target botSMSReplyTarget
 	if byTag {
 		id, err := strconv.ParseInt(strings.TrimSpace(tag), 10, 64)
 		if err != nil {
@@ -842,7 +824,7 @@ func (c *qqBotController) replyToSMS(ctx context.Context, config qqBotControlCon
 		return
 	}
 	if strings.TrimSpace(content) == "" {
-		if _, _, problem := c.replySIM(target); problem != "" {
+		if _, _, problem := c.server.botReplySIM(target); problem != "" {
 			send(problem)
 			return
 		}
@@ -1172,7 +1154,10 @@ func (c *qqBotController) finish(ctx context.Context, config qqBotControlConfig,
 		send("操作失败：" + err.Error())
 		return
 	}
-	send("✅ " + result)
+	if !strings.HasPrefix(result, "⚠️") {
+		result = "✅ " + result
+	}
+	send(result)
 }
 
 func (c *qqBotController) setInput(state qqBotInputState) {
@@ -1229,65 +1214,45 @@ func (c *qqBotController) continueInput(ctx context.Context, config qqBotControl
 
 // 通知中的回复编号就是短信在数据库中的 ID：不会重复使用，重启后仍指向同一条短信。
 
-// qqBotSMSReplyTarget 是回复短信时使用的设备和收件号码，以及收到短信的 SIM（未知时为空）。
-type qqBotSMSReplyTarget struct {
-	DeviceID string
-	Phone    string
-	ICCID    string
-}
-
 // smsReplyTarget 按编号查找收到的短信；短信不存在或不能回复时返回 false。
-func (c *qqBotController) smsReplyTarget(ctx context.Context, id int64) (qqBotSMSReplyTarget, bool, error) {
+func (c *qqBotController) smsReplyTarget(ctx context.Context, id int64) (botSMSReplyTarget, bool, error) {
 	message, err := c.server.store.SMSMessage(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
-		return qqBotSMSReplyTarget{}, false, nil
+		return botSMSReplyTarget{}, false, nil
 	}
 	if err != nil {
-		return qqBotSMSReplyTarget{}, false, err
+		return botSMSReplyTarget{}, false, err
 	}
 	if message.Direction != "inbound" && message.Direction != "received" {
-		return qqBotSMSReplyTarget{}, false, nil
+		return botSMSReplyTarget{}, false, nil
 	}
-	target, ok := qqBotSMSReplyTargetOf(c.server.newSMSNotification(ctx, message))
+	target, ok := botSMSReplyTargetOf(c.server.newSMSNotification(ctx, message))
 	return target, ok, nil
-}
-
-// qqBotSMSReplyTargetOf 返回短信通知的回复对象；发件人不能接收回复时（没有号码、
-// 字母发件人或禁发的号码）返回 false。
-func qqBotSMSReplyTargetOf(message smsNotification) (qqBotSMSReplyTarget, bool) {
-	phone := strings.TrimSpace(message.Number)
-	if device.ValidateSMSRecipient(phone) != nil {
-		return qqBotSMSReplyTarget{}, false
-	}
-	if blocked, _ := device.BlockedSMSDestination(phone); blocked {
-		return qqBotSMSReplyTarget{}, false
-	}
-	return qqBotSMSReplyTarget{DeviceID: message.DeviceID, Phone: phone, ICCID: strings.TrimSpace(message.ICCID)}, true
 }
 
 // qqBotLatestSMSTarget 保存最近一条已送达的短信通知及其接收方，供 /r 使用；只保存在内存中。
 type qqBotLatestSMSTarget struct {
 	mu        sync.Mutex
 	openID    string
-	target    qqBotSMSReplyTarget
+	target    botSMSReplyTarget
 	delivered time.Time
 	now       func() time.Time
 }
 
 var qqBotLatestSMS = &qqBotLatestSMSTarget{now: time.Now}
 
-func (latest *qqBotLatestSMSTarget) set(openID string, target qqBotSMSReplyTarget) {
+func (latest *qqBotLatestSMSTarget) set(openID string, target botSMSReplyTarget) {
 	latest.mu.Lock()
 	defer latest.mu.Unlock()
 	latest.openID, latest.target, latest.delivered = openID, target, latest.now()
 }
 
 // get 返回最近送达 openID 的短信；通知发给了其他接收方（换绑之前）时返回 false。
-func (latest *qqBotLatestSMSTarget) get(openID string) (qqBotSMSReplyTarget, bool) {
+func (latest *qqBotLatestSMSTarget) get(openID string) (botSMSReplyTarget, bool) {
 	latest.mu.Lock()
 	defer latest.mu.Unlock()
 	if latest.delivered.IsZero() || latest.openID != openID || latest.now().Sub(latest.delivered) > qqBotSMSReplyTTL {
-		return qqBotSMSReplyTarget{}, false
+		return botSMSReplyTarget{}, false
 	}
 	return latest.target, true
 }
@@ -1296,7 +1261,7 @@ func (latest *qqBotLatestSMSTarget) get(openID string) (qqBotSMSReplyTarget, boo
 // 并在送达后成为 /r 的回复对象。
 func sendQQBotSMSNotification(ctx context.Context, config map[string]any, message smsNotification) error {
 	title, text := message.Title(), message.DetailText()
-	target, repliable := qqBotSMSReplyTargetOf(message)
+	target, repliable := botSMSReplyTargetOf(message)
 	repliable = repliable && message.ID > 0 && qqBotControlEnabled(config) &&
 		notificationMatchesDevice(configStrings(config, "device_ids"), message.DeviceID)
 	if repliable {

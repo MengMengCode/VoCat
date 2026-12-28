@@ -11,6 +11,9 @@ import (
 )
 
 func (bot *telegramBot) getESIMInventoryCached(ctx context.Context, physicalID string, forceRefresh bool) ([]device.EsimInventoryEntry, error) {
+	bot.esimCacheMu.Lock()
+	generation := bot.esimCacheGeneration
+	bot.esimCacheMu.Unlock()
 	if !forceRefresh {
 		bot.esimCacheMu.Lock()
 		if entry, ok := bot.esimCache[physicalID]; ok && time.Since(entry.fetchedAt) < telegramESIMCacheTTL {
@@ -30,7 +33,10 @@ func (bot *telegramBot) getESIMInventoryCached(ctx context.Context, physicalID s
 	if bot.esimCache == nil {
 		bot.esimCache = make(map[string]telegramESIMCacheEntry)
 	}
-	bot.esimCache[physicalID] = telegramESIMCacheEntry{inventory: inventory, fetchedAt: time.Now()}
+	// A change made during this read may already have made it outdated.
+	if generation == bot.esimCacheGeneration {
+		bot.esimCache[physicalID] = telegramESIMCacheEntry{inventory: inventory, fetchedAt: time.Now()}
+	}
 	bot.esimCacheMu.Unlock()
 	return inventory, nil
 }
@@ -38,6 +44,7 @@ func (bot *telegramBot) getESIMInventoryCached(ctx context.Context, physicalID s
 func (bot *telegramBot) invalidateESIMCache(physicalID string) {
 	bot.esimCacheMu.Lock()
 	delete(bot.esimCache, physicalID)
+	bot.esimCacheGeneration++
 	bot.esimCacheMu.Unlock()
 }
 
@@ -115,11 +122,23 @@ func (bot *telegramBot) sendESIMProfiles(ctx context.Context, config telegramRun
 	}
 
 	if devToken != "" {
+		actionRow := []map[string]string{telegramButton("📥 下载 eSIM", "d:"+devToken+":esim_dl")}
+		if len(inventory) > 1 {
+			// Several eUICCs: the button decides which one receives the profile.
+			actionRow = nil
+			for index, group := range inventory {
+				token, tokenErr := bot.putPending(telegramPendingAction{
+					Kind: "menu_esim_chip", DeviceID: deviceID, TargetAID: group.Info.AID,
+					ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
+				})
+				if tokenErr == nil {
+					rows = append(rows, []map[string]string{telegramButton(
+						fmt.Sprintf("📥 下载到 eUICC #%d（…%s）", index+1, tailDigits(group.Info.EID, 4)), "es:"+token+":dl")})
+				}
+			}
+		}
 		rows = append(rows,
-			[]map[string]string{
-				telegramButton("📥 下载 eSIM", "d:"+devToken+":esim_dl"),
-				telegramButton("🔄 刷新列表", "d:"+devToken+":esim_refresh"),
-			},
+			append(actionRow, telegramButton("🔄 刷新列表", "d:"+devToken+":esim_refresh")),
 			[]map[string]string{
 				telegramButton("⬅️ 返回设备", "d:"+devToken+":menu"),
 				telegramButton("🏠 主菜单", "menu:home"),
@@ -171,6 +190,12 @@ func (bot *telegramBot) dispatchESIMCallback(
 			fmt.Sprintf("✏️ %s\n\n当前名称：%s\nICCID：%s\n\n请直接发送新的名称：",
 				tgBold("重命名 eSIM Profile"), tgEsc(firstNonEmpty(action.TargetName, "未命名")), tgCode(action.TargetICCID)),
 			telegramKeyboard([]map[string]string{telegramButton("❌ 取消输入", "input:cancel")}))
+	case "dl":
+		if action.Kind != "menu_esim_chip" {
+			bot.sendExpiredMenu(ctx, config, chatID)
+			return
+		}
+		bot.beginESIMDownload(ctx, config, chatID, adminID, action.DeviceID, action.TargetAID)
 	case "delete":
 		if action.Kind != "menu_esim_profile" {
 			bot.sendExpiredMenu(ctx, config, chatID)
@@ -249,7 +274,11 @@ func (bot *telegramBot) confirmESIMSwitch(
 		bot.sendMenuText(ctx, config, chatID, "❌ 无法切换："+err.Error(), bot.homeKeyboard())
 		return
 	}
-	inventory, invErr := bot.getESIMInventoryCached(ctx, physicalID, false)
+	// The profile may have been switched elsewhere since the list was cached.
+	if messageID, _ := ctx.Value(telegramMenuMessageContextKey{}).(int64); messageID != 0 {
+		_ = bot.sendMenuText(ctx, config, chatID, "⏳ 正在读取当前 Profile 状态…", nil)
+	}
+	inventory, invErr := bot.getESIMInventoryCached(ctx, physicalID, true)
 	if invErr != nil {
 		bot.sendMenuText(ctx, config, chatID, "❌ 无法读取 Profile："+invErr.Error(), bot.homeKeyboard())
 		return
@@ -366,10 +395,10 @@ func (bot *telegramBot) executeESIMRename(
 		bot.sendMenuText(ctx, config, chatID, "❌ 重命名失败："+err.Error(), bot.homeKeyboard())
 		return
 	}
-	bot.invalidateESIMCache(physicalID)
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err = bot.server.devices.ESIMRenameProfile(opCtx, physicalID, iccid, nickname, aidHex)
 	cancel()
+	bot.invalidateESIMCache(physicalID)
 	if err != nil {
 		bot.sendMenuText(ctx, config, chatID, "❌ 重命名失败："+err.Error(), bot.homeKeyboard())
 		return
@@ -461,11 +490,26 @@ func parseTelegramLPA(raw string) (telegramLPACode, bool) {
 	return parsed, true
 }
 
+// beginESIMDownload asks for the activation code. aidHex selects the eUICC and is
+// empty when the device has only one.
+func (bot *telegramBot) beginESIMDownload(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, aidHex string) {
+	if _, _, _, err := bot.device(deviceID); err != nil {
+		bot.sendMenuText(ctx, config, chatID, "❌ 设备不可用："+err.Error(), bot.homeKeyboard())
+		return
+	}
+	bot.setInput(telegramInputState{
+		Kind: "esim_download", DeviceID: deviceID, TargetAID: aidHex, ChatID: chatID, AdminID: adminID,
+	})
+	bot.sendMenuText(ctx, config, chatID,
+		"📥 请发送 eSIM 激活码：\n支持标准 LPA 字符串（如 LPA:1$smdp.example.com$MATCHING-ID），或直接发送「SM-DP+ 地址 空格 匹配码」。\n\n设备："+bot.deviceLabel(ctx, deviceID),
+		telegramKeyboard([]map[string]string{telegramButton("❌ 取消输入", "input:cancel")}))
+}
+
 func (bot *telegramBot) confirmESIMDownload(
 	ctx context.Context,
 	config telegramRuntimeConfig,
 	chatID, adminID int64,
-	deviceID, rawInput string,
+	deviceID, aidHex, rawInput string,
 ) {
 	parsed, ok := parseTelegramLPA(rawInput)
 	if !ok {
@@ -474,7 +518,7 @@ func (bot *telegramBot) confirmESIMDownload(
 	}
 	if parsed.ConfirmationCodeRequired && parsed.ConfirmationCode == "" {
 		bot.setInput(telegramInputState{
-			Kind: "esim_confirm_code", DeviceID: deviceID, Argument: parsed.SMDP, Text: parsed.MatchingID,
+			Kind: "esim_confirm_code", DeviceID: deviceID, Argument: parsed.SMDP, Text: parsed.MatchingID, TargetAID: aidHex,
 			ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
 		})
 		lines := []string{
@@ -490,14 +534,14 @@ func (bot *telegramBot) confirmESIMDownload(
 			telegramKeyboard([]map[string]string{telegramButton("❌ 取消输入", "input:cancel")}))
 		return
 	}
-	bot.askESIMDownloadConfirmation(ctx, config, chatID, adminID, deviceID, parsed.SMDP, parsed.MatchingID, parsed.ConfirmationCode)
+	bot.askESIMDownloadConfirmation(ctx, config, chatID, adminID, deviceID, aidHex, parsed.SMDP, parsed.MatchingID, parsed.ConfirmationCode)
 }
 
 func (bot *telegramBot) askESIMDownloadConfirmation(
 	ctx context.Context,
 	config telegramRuntimeConfig,
 	chatID, adminID int64,
-	deviceID, smdp, matchingID, confirmCode string,
+	deviceID, aidHex, smdp, matchingID, confirmCode string,
 ) {
 	summary := fmt.Sprintf("📥 确认下载并写入 eSIM Profile？\n\n设备：%s\nSM-DP+：%s", bot.deviceLabel(ctx, deviceID), smdp)
 	if matchingID != "" {
@@ -507,7 +551,7 @@ func (bot *telegramBot) askESIMDownloadConfirmation(
 		summary += "\n确认码：已提供"
 	}
 	bot.askConfirmation(ctx, config, telegramPendingAction{
-		Kind: "esim_download", DeviceID: deviceID, Argument: smdp, Text: matchingID, Extra: confirmCode,
+		Kind: "esim_download", DeviceID: deviceID, Argument: smdp, Text: matchingID, Extra: confirmCode, TargetAID: aidHex,
 		ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
 	}, summary)
 }
@@ -524,6 +568,7 @@ func (bot *telegramBot) executeESIMDownload(ctx context.Context, action telegram
 		SMDP:             action.Argument,
 		MatchingID:       action.Text,
 		ConfirmationCode: action.Extra,
+		AIDHex:           action.TargetAID,
 	}
 	result, err := bot.server.devices.ESIMDownloadProfile(opCtx, physicalID, params, nil)
 	if err != nil {

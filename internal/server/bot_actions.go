@@ -274,6 +274,44 @@ func (s *Server) botActiveICCID(deviceID string) (string, error) {
 	return smsIdentityFromSnapshot(entry.Snapshot).ICCID, nil
 }
 
+// botSMSReplyTarget 是回复短信时使用的设备和收件号码，以及收到短信的 SIM（未知时为空）。
+type botSMSReplyTarget struct {
+	DeviceID string
+	Phone    string
+	ICCID    string
+}
+
+// botSMSReplyTargetOf 返回短信通知的回复对象；发件人不能接收回复时（没有号码、
+// 字母发件人或禁发的号码）返回 false。
+func botSMSReplyTargetOf(message smsNotification) (botSMSReplyTarget, bool) {
+	phone := strings.TrimSpace(message.Number)
+	if device.ValidateSMSRecipient(phone) != nil {
+		return botSMSReplyTarget{}, false
+	}
+	if blocked, _ := device.BlockedSMSDestination(phone); blocked {
+		return botSMSReplyTarget{}, false
+	}
+	return botSMSReplyTarget{DeviceID: message.DeviceID, Phone: phone, ICCID: strings.TrimSpace(message.ICCID)}, true
+}
+
+// botReplySIM 核对回复会从收到短信的 SIM 发出。已经换成另一张 SIM 时返回 problem，不能发送；
+// 任一方的 ICCID 未知时无法核对，返回 warning。
+func (s *Server) botReplySIM(target botSMSReplyTarget) (active, warning, problem string) {
+	active, err := s.botActiveICCID(target.DeviceID)
+	switch {
+	case err != nil:
+		return "", "", "无法发送短信：" + err.Error()
+	case target.ICCID == "" || active == "":
+		return active, "注意：无法确认这条短信由哪张 SIM 收到，回复会从当前启用的 SIM 发出。", ""
+	case !strings.EqualFold(target.ICCID, active):
+		return active, "", fmt.Sprintf(
+			"没有发送：收到这条短信的 SIM（ICCID …%s）当前未启用，回复会从另一张 SIM（…%s）发出。\n"+
+				"请先切换回原来的 SIM 再回复；要从当前 SIM 发送，请用 /sms %s %s <内容>。",
+			tailDigits(target.ICCID, 4), tailDigits(active, 4), target.DeviceID, target.Phone)
+	}
+	return active, "", ""
+}
+
 // botExecuteSMSFromSIM 只在 iccid 仍是当前启用的 SIM 时发送短信。核对和发送期间持有 Profile 切换使用的锁，
 // 切换不会在两者之间完成。
 func (s *Server) botExecuteSMSFromSIM(ctx context.Context, deviceID, iccid, phone, text string) (string, error) {

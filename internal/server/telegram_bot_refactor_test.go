@@ -257,14 +257,17 @@ func TestTelegramNotificationButtonsDoNotOverwriteSMS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := bot.sendSMSNotification(ctx, cfg, store.SMSMessage{
+	saved, err := db.SaveSMSMessage(ctx, store.SMSMessage{
 		DeviceID:  "EC20",
-		Peer:      "Apple",
+		Peer:      "+15551234567",
 		Direction: "inbound",
 		Body:      "验证码：482910",
 		Timestamp: time.Now(),
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bot.sendSMSNotification(ctx, cfg, saved); err != nil {
 		t.Fatal(err)
 	}
 	notifReq := tr.last()
@@ -358,7 +361,7 @@ func TestParseTelegramLPAAndConfirmationCodePrompt(t *testing.T) {
 	}
 
 	// Sending LPA:1$...$$1 must ask for confirmation code instead of submitting "1".
-	bot.confirmESIMDownload(ctx, cfg, 100, 200, "EC20", "LPA:1$smdp.example.com$ABC$$1")
+	bot.confirmESIMDownload(ctx, cfg, 100, 200, "EC20", "", "LPA:1$smdp.example.com$ABC$$1")
 	state, ok := bot.input(100, 200)
 	if !ok || state.Kind != "esim_confirm_code" || state.Argument != "smdp.example.com" || state.Text != "ABC" {
 		t.Fatalf("expected esim_confirm_code prompt state, got %+v ok=%t", state, ok)
@@ -628,7 +631,7 @@ func TestTelegramSMSInboxExtractsOTPAndSupportsQuickReply(t *testing.T) {
 	}
 	saved, err := db.SaveSMSMessage(ctx, store.SMSMessage{
 		DeviceID:  "EC20",
-		Peer:      "Apple",
+		Peer:      "+15551234567",
 		Direction: "inbound",
 		Body:      "您的验证码：482910（5分钟内有效）。",
 		Timestamp: time.Now(),
@@ -643,7 +646,7 @@ func TestTelegramSMSInboxExtractsOTPAndSupportsQuickReply(t *testing.T) {
 	bot.sendSMSInbox(ctx, cfg, 100, 200, "", 0)
 	inboxReq := tr.last()
 	inboxText, _ := inboxReq.Payload["text"].(string)
-	if !strings.Contains(inboxText, "Apple") || !strings.Contains(inboxText, "482910") {
+	if !strings.Contains(inboxText, "+15551234567") || !strings.Contains(inboxText, "482910") {
 		t.Fatalf("SMS inbox missing sender or OTP:\n%s", inboxText)
 	}
 
@@ -674,7 +677,7 @@ func TestTelegramSMSInboxExtractsOTPAndSupportsQuickReply(t *testing.T) {
 		Data:    replyData,
 	})
 	state, ok := bot.input(100, 200)
-	if !ok || state.Kind != "sms_text" || state.DeviceID != "EC20" || state.Argument != "Apple" {
+	if !ok || state.Kind != "sms_text" || state.DeviceID != "EC20" || state.Argument != "+15551234567" {
 		t.Fatalf("quick reply did not prime sms_text input: %+v, ok=%t", state, ok)
 	}
 }
@@ -712,10 +715,10 @@ func TestTelegramESIMCacheStateCheckAndErrorInvalidation(t *testing.T) {
 	if text, _ := tr.last().Payload["text"].(string); !strings.Contains(text, "已经处于启用状态") {
 		t.Fatalf("expected already-enabled guard, got: %s", text)
 	}
-	// Switching to disabled profile uses cached inventory (still 1 hardware read).
+	// Every switch request reads the current state instead of the cached list.
 	bot.confirmESIMSwitch(ctx, cfg, 100, 200, "EC20", "89441000400128013904", "A0000005591010FFFFFFFF8900000100", "HK Club")
-	if esimCtrl.inventoryCalls != 1 {
-		t.Fatalf("inventoryCalls after cached confirm = %d, want 1", esimCtrl.inventoryCalls)
+	if esimCtrl.inventoryCalls != 3 {
+		t.Fatalf("inventoryCalls after two switch requests = %d, want 3", esimCtrl.inventoryCalls)
 	}
 
 	// Failing ESIMDisableProfile must still invalidate the eSIM cache.
@@ -725,8 +728,8 @@ func TestTelegramESIMCacheStateCheckAndErrorInvalidation(t *testing.T) {
 		t.Fatal("expected disable error")
 	}
 	bot.sendESIMProfiles(ctx, cfg, 100, 200, "EC20", false)
-	if esimCtrl.inventoryCalls != 2 {
-		t.Fatalf("inventoryCalls after failed disable = %d, want 2 (cache should be cleared)", esimCtrl.inventoryCalls)
+	if esimCtrl.inventoryCalls != 4 {
+		t.Fatalf("inventoryCalls after failed disable = %d, want 4 (cache should be cleared)", esimCtrl.inventoryCalls)
 	}
 	listReq := tr.last()
 	listText, _ := listReq.Payload["text"].(string)

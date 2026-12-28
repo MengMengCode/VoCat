@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,28 +24,25 @@ func (bot *telegramBot) sendSMSInbox(
 	if page < 0 {
 		page = 0
 	}
-	filter := store.SMSFilter{Limit: (page+1)*telegramSMSPageSize + 1}
+	filter := store.SMSFilter{}
 	if deviceID != "" {
 		filter = bot.server.smsStoreFilter(ctx, deviceID, "")
-		filter.Limit = (page+1)*telegramSMSPageSize + 1
 	}
-	messages, err := bot.server.store.ListSMSMessages(ctx, filter)
+	filter.Limit = telegramSMSPageSize + 1
+	filter.Offset = page * telegramSMSPageSize
+	pageItems, err := bot.server.store.ListSMSMessages(ctx, filter)
+	if err == nil && len(pageItems) == 0 && page > 0 {
+		page, filter.Offset = 0, 0
+		pageItems, err = bot.server.store.ListSMSMessages(ctx, filter)
+	}
 	if err != nil {
 		bot.sendMenuText(ctx, config, chatID, "❌ 读取短信失败："+err.Error(), bot.homeKeyboard())
 		return
 	}
-
-	start := page * telegramSMSPageSize
-	if start >= len(messages) && page > 0 {
-		page = 0
-		start = 0
+	hasNext := len(pageItems) > telegramSMSPageSize
+	if hasNext {
+		pageItems = pageItems[:telegramSMSPageSize]
 	}
-	end := start + telegramSMSPageSize
-	hasNext := len(messages) > end
-	if end > len(messages) {
-		end = len(messages)
-	}
-	pageItems := messages[start:end]
 
 	title := "💬 " + tgBold("短信中心")
 	if deviceID != "" {
@@ -162,18 +161,7 @@ func (bot *telegramBot) dispatchSMSCallback(
 			bot.sendExpiredMenu(ctx, config, chatID)
 			return
 		}
-		if _, _, _, err := bot.device(action.DeviceID); err != nil {
-			bot.sendMenuText(ctx, config, chatID, "❌ 无法回复："+err.Error(), bot.homeKeyboard())
-			return
-		}
-		bot.setInput(telegramInputState{
-			Kind: "sms_text", DeviceID: action.DeviceID, Argument: action.Argument,
-			ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
-		})
-		bot.sendMenuHTML(ctx, config, chatID,
-			fmt.Sprintf("↩️ %s\n\n设备：%s\n收件人：%s\n\n请直接发送回复内容：",
-				tgBold("快捷回复短信"), tgEsc(bot.deviceLabel(ctx, action.DeviceID)), tgCode(action.Argument)),
-			telegramKeyboard([]map[string]string{telegramButton("❌ 取消回复", "input:cancel")}))
+		bot.beginSMSReply(ctx, config, chatID, adminID, action.NumericID)
 	case "del":
 		if action.Kind != "menu_sms_msg" {
 			bot.sendExpiredMenu(ctx, config, chatID)
@@ -188,6 +176,65 @@ func (bot *telegramBot) dispatchSMSCallback(
 	default:
 		bot.sendExpiredMenu(ctx, config, chatID)
 	}
+}
+
+// dispatchSMSNotificationCallback handles the buttons under an SMS notification,
+// which name the stored SMS instead of a menu token.
+func (bot *telegramBot) dispatchSMSNotificationCallback(
+	ctx context.Context,
+	config telegramRuntimeConfig,
+	chatID, adminID int64,
+	rawID, operation string,
+) {
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		bot.sendExpiredMenu(ctx, config, chatID)
+		return
+	}
+	if operation == "reply" {
+		bot.beginSMSReply(ctx, config, chatID, adminID, id)
+		return
+	}
+	msg, err := bot.server.store.SMSMessage(ctx, id)
+	if err != nil {
+		bot.sendSMSLookupError(ctx, config, chatID, err)
+		return
+	}
+	bot.sendDeviceMenu(ctx, config, chatID, adminID, bot.server.newSMSNotification(ctx, msg).DeviceID)
+}
+
+func (bot *telegramBot) sendSMSLookupError(ctx context.Context, config telegramRuntimeConfig, chatID int64, err error) {
+	text := "❌ 读取短信失败：" + err.Error()
+	if errors.Is(err, store.ErrNotFound) {
+		text = "❌ 这条短信已被删除。"
+	}
+	bot.sendMenuText(ctx, config, chatID, text, bot.homeKeyboard())
+}
+
+// beginSMSReply asks for the text of a reply to a stored SMS.
+func (bot *telegramBot) beginSMSReply(ctx context.Context, config telegramRuntimeConfig, chatID, adminID, messageID int64) {
+	msg, err := bot.server.store.SMSMessage(ctx, messageID)
+	if err != nil {
+		bot.sendSMSLookupError(ctx, config, chatID, err)
+		return
+	}
+	target, repliable := botSMSReplyTargetOf(bot.server.newSMSNotification(ctx, msg))
+	if !repliable {
+		bot.sendMenuText(ctx, config, chatID, "❌ 该号码不能接收短信回复。", bot.homeKeyboard())
+		return
+	}
+	if _, _, problem := bot.server.botReplySIM(target); problem != "" {
+		bot.sendMenuText(ctx, config, chatID, "❌ "+problem, bot.homeKeyboard())
+		return
+	}
+	bot.setInput(telegramInputState{
+		Kind: "sms_text", DeviceID: target.DeviceID, Argument: target.Phone, Reply: &target,
+		ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
+	})
+	bot.sendMenuHTML(ctx, config, chatID,
+		fmt.Sprintf("↩️ %s\n\n设备：%s\n收件人：%s\n\n请直接发送回复内容：",
+			tgBold("快捷回复短信"), tgEsc(bot.deviceLabel(ctx, target.DeviceID)), tgCode(target.Phone)),
+		telegramKeyboard([]map[string]string{telegramButton("❌ 取消回复", "input:cancel")}))
 }
 
 func (bot *telegramBot) sendSMSDetail(
@@ -229,12 +276,16 @@ func (bot *telegramBot) sendSMSDetail(
 
 	var rows [][]map[string]string
 	var actionRow []map[string]string
-	if msg.DeviceID != "" && msg.Peer != "" {
+	if _, repliable := botSMSReplyTargetOf(bot.server.newSMSNotification(ctx, msg)); repliable {
 		if replyToken, err := bot.putPending(telegramPendingAction{
-			Kind: "menu_sms_reply", DeviceID: msg.DeviceID, Argument: msg.Peer,
+			Kind: "menu_sms_reply", NumericID: msg.ID,
 			ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
 		}); err == nil {
-			actionRow = append(actionRow, telegramButton("↩️ 回复发件人", "sms:"+replyToken+":reply"))
+			label := "↩️ 回复发件人"
+			if msg.Direction != "inbound" && msg.Direction != "received" {
+				label = "✉️ 再次发送"
+			}
+			actionRow = append(actionRow, telegramButton(label, "sms:"+replyToken+":reply"))
 		}
 	}
 	if delToken, err := bot.putPending(telegramPendingAction{

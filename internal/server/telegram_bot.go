@@ -13,13 +13,13 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"vocat/internal/device"
 	"vocat/internal/modem"
@@ -36,6 +36,7 @@ const (
 	telegramInputTTL           = 10 * time.Minute
 	telegramDNSCacheTTL        = 60 * time.Second
 	telegramConfigCacheTTL     = 3 * time.Second
+	telegramMessageLimit       = 3900
 	telegramESIMCacheTTL       = 20 * time.Second
 	telegramVoiceReceiveOnly   = "语音通话仅支持接听来电。可用 /calls 查看当前通话。"
 )
@@ -80,6 +81,8 @@ type telegramBot struct {
 
 	esimCacheMu sync.Mutex
 	esimCache   map[string]telegramESIMCacheEntry
+	// esimCacheGeneration changes on every invalidation.
+	esimCacheGeneration uint64
 
 	pendingMu sync.Mutex
 	pending   map[string]telegramPendingAction
@@ -106,6 +109,7 @@ type telegramPendingAction struct {
 	Page        int
 	NumericID   int64
 	Extra       string
+	Reply       *botSMSReplyTarget // set when the SMS answers a stored one
 }
 
 type telegramInputState struct {
@@ -118,6 +122,7 @@ type telegramInputState struct {
 	CreatedAt   time.Time
 	TargetAID   string
 	TargetICCID string
+	Reply       *botSMSReplyTarget // set when the SMS answers a stored one
 }
 
 type telegramAPIResponse struct {
@@ -221,17 +226,16 @@ func (bot *telegramBot) poll(ctx context.Context) {
 		if len(updates) == 0 {
 			continue
 		}
-		for _, update := range updates {
-			if update.UpdateID >= offset {
-				offset = update.UpdateID + 1
-			}
-		}
 		// Reload fresh config (bypassing the 3s cache) after the long poll
 		// returns so a revoked admin or disabled bot cannot run commands
 		// received during the poll window.
 		freshConfig, freshEnabled, freshErr := bot.loadConfigFresh(ctx)
 		if freshErr != nil {
+			// The offset still points at this batch, so the next poll returns it again.
 			bot.warn("reload Telegram bot configuration", freshErr)
+			if !waitTelegram(ctx, telegramPollInterval) {
+				return
+			}
 			continue
 		}
 		if !freshEnabled || freshConfig.AdminID <= 0 || freshConfig.Token != activeToken {
@@ -240,6 +244,9 @@ func (bot *telegramBot) poll(ctx context.Context) {
 			continue
 		}
 		for _, update := range updates {
+			if update.UpdateID >= offset {
+				offset = update.UpdateID + 1
+			}
 			update := update
 			go bot.handleUpdate(ctx, freshConfig, update)
 		}
@@ -317,10 +324,15 @@ func (bot *telegramBot) handleUpdate(ctx context.Context, config telegramRuntime
 		bot.sendText(ctx, config, message.Chat.ID, telegramVoiceReceiveOnly, bot.homeKeyboard())
 		return
 	}
-	if _, waiting := bot.input(message.Chat.ID, message.From.ID); waiting &&
+	if state, waiting := bot.input(message.Chat.ID, message.From.ID); waiting &&
 		command != "menu" && command != "start" && command != "cancel" {
-		bot.handleInputMessage(ctx, config, message)
-		return
+		// Only free text may start with a slash. Anywhere else a command means
+		// the user moved on, so it must not become a profile name or AT command.
+		if command == "" || state.Kind == "sms_text" || state.Kind == "ussd_reply" {
+			bot.handleInputMessage(ctx, config, message)
+			return
+		}
+		bot.clearInput(message.Chat.ID, message.From.ID)
 	}
 	if command == "" {
 		bot.handleInputMessage(ctx, config, message)
@@ -476,6 +488,7 @@ func (bot *telegramBot) handleCallback(ctx context.Context, config telegramRunti
 	if !fromNotification {
 		ctx = context.WithValue(ctx, telegramMenuMessageContextKey{}, callback.Message.MessageID)
 	}
+	bot.clearAbandonedInput(data, chatID, adminID)
 
 	switch data {
 	case "menu:home":
@@ -516,13 +529,17 @@ func (bot *telegramBot) handleCallback(ctx context.Context, config telegramRunti
 			bot.sendText(ctx, config, chatID, telegramVoiceReceiveOnly, bot.homeKeyboard())
 			return
 		}
+		if fromNotification {
+			bot.dispatchSMSNotificationCallback(ctx, config, chatID, adminID, token, operation)
+			return
+		}
 		action, found := bot.getPending(token, chatID, adminID)
 		if !found {
 			bot.sendExpiredMenu(ctx, config, chatID)
 			return
 		}
 		switch prefix {
-		case "d", "nd":
+		case "d":
 			if action.Kind != "menu_device" {
 				bot.sendExpiredMenu(ctx, config, chatID)
 				return
@@ -542,7 +559,7 @@ func (bot *telegramBot) handleCallback(ctx context.Context, config telegramRunti
 			bot.dispatchCallAction(ctx, config, chatID, adminID, action.DeviceID, operation)
 		case "es":
 			bot.dispatchESIMCallback(ctx, config, chatID, adminID, action, operation)
-		case "sms", "ns":
+		case "sms":
 			bot.dispatchSMSCallback(ctx, config, chatID, adminID, action, operation)
 		case "cl":
 			bot.dispatchCallHistoryCallback(ctx, config, chatID, adminID, action, operation)
@@ -684,10 +701,8 @@ func (bot *telegramBot) sendMainMenu(ctx context.Context, config telegramRuntime
 	}
 	unreadSMS := 0
 	if bot.server != nil && bot.server.store != nil {
-		if contacts, err := bot.server.store.ListSMSContacts(ctx, store.SMSFilter{Limit: 100}); err == nil {
-			for _, c := range contacts {
-				unreadSMS += c.UnreadCount
-			}
+		if count, err := bot.server.store.CountUnreadSMS(ctx); err == nil {
+			unreadSMS = count
 		}
 	}
 	summary := fmt.Sprintf("📱 设备 %d/%d 在线", onlineDevices, totalDevices)
@@ -893,8 +908,7 @@ func (bot *telegramBot) dispatchDeviceChoice(
 	case "esim_refresh":
 		bot.sendESIMProfiles(ctx, config, chatID, adminID, deviceID, true)
 	case "esim_dl":
-		bot.beginInput(ctx, config, chatID, adminID, deviceID, "esim_download",
-			"📥 请发送 eSIM 激活码：\n支持标准 LPA 字符串（如 LPA:1$smdp.example.com$MATCHING-ID），或直接发送「SM-DP+ 地址 空格 匹配码」。")
+		bot.beginESIMDownload(ctx, config, chatID, adminID, deviceID, "")
 	case "wfc":
 		bot.sendVoWiFiMenu(ctx, config, chatID, adminID, deviceID)
 	case "sms":
@@ -1341,27 +1355,38 @@ func telegramSignalLine(snapshot *device.Snapshot) string {
 }
 
 func (bot *telegramBot) confirmSMS(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, deviceID, phone, text string) {
-	phone = strings.TrimSpace(phone)
-	text = strings.TrimSpace(text)
-	if _, _, _, err := bot.device(deviceID); err != nil {
-		bot.sendMenuText(ctx, config, chatID, "❌ 无法发送："+err.Error(), bot.homeKeyboard())
+	bot.confirmSMSAction(ctx, config, telegramPendingAction{
+		Kind: "sms", DeviceID: deviceID, Argument: phone, Text: text, ChatID: chatID, AdminID: adminID,
+	}, "")
+}
+
+// confirmSMSReply asks for confirmation only while the SIM that received the SMS
+// is active; sending checks it again.
+func (bot *telegramBot) confirmSMSReply(ctx context.Context, config telegramRuntimeConfig, chatID, adminID int64, target botSMSReplyTarget, text string) {
+	active, warning, problem := bot.server.botReplySIM(target)
+	if problem != "" {
+		bot.sendMenuText(ctx, config, chatID, "❌ "+problem, bot.homeKeyboard())
 		return
 	}
-	if blocked, reason := device.BlockedSMSDestination(phone); blocked {
-		bot.sendMenuText(ctx, config, chatID, "❌ 无法发送："+reason, bot.homeKeyboard())
+	bot.confirmSMSAction(ctx, config, telegramPendingAction{
+		Kind: "sms", DeviceID: target.DeviceID, Argument: target.Phone, Text: text,
+		TargetICCID: active, Reply: &target, ChatID: chatID, AdminID: adminID,
+	}, warning)
+}
+
+func (bot *telegramBot) confirmSMSAction(ctx context.Context, config telegramRuntimeConfig, action telegramPendingAction, warning string) {
+	action.Argument, action.Text = strings.TrimSpace(action.Argument), strings.TrimSpace(action.Text)
+	if err := bot.server.botValidateSMS(action.DeviceID, action.Argument, action.Text); err != nil {
+		bot.sendMenuText(ctx, config, action.ChatID, "❌ 无法发送："+err.Error(), bot.homeKeyboard())
 		return
 	}
-	if text == "" {
-		bot.sendMenuText(ctx, config, chatID, "⚠️ 短信内容不能为空。", bot.homeKeyboard())
-		return
+	action.CreatedAt = time.Now()
+	summary := fmt.Sprintf("✉️ 确认发送短信？\n\n设备：%s\n收件人：%s\n内容：%s",
+		bot.deviceLabel(ctx, action.DeviceID), action.Argument, truncateTelegramText(action.Text, 800))
+	if warning != "" {
+		summary += "\n\n⚠️ " + warning
 	}
-	action := telegramPendingAction{
-		Kind: "sms", DeviceID: deviceID, Argument: phone, Text: text,
-		ChatID: chatID, AdminID: adminID, CreatedAt: time.Now(),
-	}
-	bot.askConfirmation(ctx, config, action,
-		fmt.Sprintf("✉️ 确认发送短信？\n\n设备：%s\n收件人：%s\n内容：%s",
-			bot.deviceLabel(ctx, deviceID), phone, truncateTelegramText(text, 800)))
+	bot.askConfirmation(ctx, config, action, summary)
 }
 
 func (bot *telegramBot) askConfirmation(ctx context.Context, config telegramRuntimeConfig, action telegramPendingAction, text string) {
@@ -1420,6 +1445,19 @@ func (bot *telegramBot) clearInput(chatID, adminID int64) {
 	delete(bot.inputs, telegramInputKey(chatID, adminID))
 }
 
+// clearAbandonedInput drops a waiting prompt when the user opens another menu, so
+// a later message is not taken as its answer. An open USSD session is kept: the
+// network is still waiting for the reply.
+func (bot *telegramBot) clearAbandonedInput(callbackData string, chatID, adminID int64) {
+	switch prefix, _, _ := strings.Cut(callbackData, ":"); prefix {
+	case "confirm", "cancel", "input", "uc":
+		return
+	}
+	if state, ok := bot.input(chatID, adminID); ok && state.Kind != "ussd_reply" {
+		bot.clearInput(chatID, adminID)
+	}
+}
+
 func (bot *telegramBot) input(chatID, adminID int64) (telegramInputState, bool) {
 	bot.inputMu.Lock()
 	defer bot.inputMu.Unlock()
@@ -1454,16 +1492,20 @@ func (bot *telegramBot) handleInputMessage(ctx context.Context, config telegramR
 			telegramKeyboard([]map[string]string{telegramButton("❌ 取消", "input:cancel")}))
 	case "sms_text":
 		bot.clearInput(message.Chat.ID, message.From.ID)
+		if state.Reply != nil {
+			bot.confirmSMSReply(ctx, config, message.Chat.ID, message.From.ID, *state.Reply, value)
+			return
+		}
 		bot.confirmSMS(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, state.Argument, value)
 	case "esim_rename":
 		bot.clearInput(message.Chat.ID, message.From.ID)
 		bot.executeESIMRename(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, state.TargetICCID, state.TargetAID, value)
 	case "esim_download":
 		bot.clearInput(message.Chat.ID, message.From.ID)
-		bot.confirmESIMDownload(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, value)
+		bot.confirmESIMDownload(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, state.TargetAID, value)
 	case "esim_confirm_code":
 		bot.clearInput(message.Chat.ID, message.From.ID)
-		bot.askESIMDownloadConfirmation(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, state.Argument, state.Text, value)
+		bot.askESIMDownloadConfirmation(ctx, config, message.Chat.ID, message.From.ID, state.DeviceID, state.TargetAID, state.Argument, state.Text, value)
 	case "call_number":
 		bot.clearInput(message.Chat.ID, message.From.ID)
 		bot.sendText(ctx, config, message.Chat.ID, telegramVoiceReceiveOnly, bot.homeKeyboard())
@@ -1536,6 +1578,9 @@ func (bot *telegramBot) takePending(token string, chatID, adminID int64) (telegr
 }
 
 func (bot *telegramBot) executeSMS(ctx context.Context, action telegramPendingAction) (string, error) {
+	if action.Reply != nil {
+		return bot.server.botExecuteSMSFromSIM(ctx, action.DeviceID, action.TargetICCID, action.Argument, action.Text)
+	}
 	return bot.server.botExecuteSMS(ctx, action.DeviceID, action.Argument, action.Text)
 }
 
@@ -1859,26 +1904,17 @@ func (bot *telegramBot) sendSMSNotification(ctx context.Context, config telegram
 	}
 	text := notification.TelegramText()
 	var markup any
-	if config.AdminID > 0 && notification.DeviceID != "" {
-		if chatID, err := strconv.ParseInt(config.ChatID, 10, 64); err == nil {
+	if config.AdminID > 0 && notification.DeviceID != "" && message.ID > 0 {
+		if _, err := strconv.ParseInt(config.ChatID, 10, 64); err == nil {
+			// The buttons carry the stored SMS ID, so they keep working after a
+			// restart and however old the notification is.
+			id := strconv.FormatInt(message.ID, 10)
 			var row []map[string]string
-			if notification.Number != "" && notification.Number != "--" {
-				if replyToken, err := bot.putPending(telegramPendingAction{
-					Kind: "menu_sms_reply", DeviceID: notification.DeviceID, Argument: notification.Number,
-					ChatID: chatID, AdminID: config.AdminID, CreatedAt: time.Now(),
-				}); err == nil {
-					row = append(row, telegramButton("↩️ 快捷回复", "ns:"+replyToken+":reply"))
-				}
+			if _, repliable := botSMSReplyTargetOf(notification); repliable {
+				row = append(row, telegramButton("↩️ 快捷回复", "ns:"+id+":reply"))
 			}
-			if devToken, err := bot.putPending(telegramPendingAction{
-				Kind: "menu_device", DeviceID: notification.DeviceID,
-				ChatID: chatID, AdminID: config.AdminID, CreatedAt: time.Now(),
-			}); err == nil {
-				row = append(row, telegramButton("📱 设备面板", "nd:"+devToken+":menu"))
-			}
-			if len(row) > 0 {
-				markup = telegramKeyboard(row)
-			}
+			row = append(row, telegramButton("📱 设备面板", "nd:"+id+":menu"))
+			markup = telegramKeyboard(row)
 		}
 	}
 	return bot.sendText(ctx, config, 0, text, markup)
@@ -2009,17 +2045,6 @@ func (bot *telegramBot) resolveEndpoint(ctx context.Context, config telegramRunt
 		return nil, err
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
-	if strings.TrimSpace(config.Proxy) != "" {
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-			return nil, fmt.Errorf("%w: %s", errUnsafeDestination, host)
-		}
-		if literal, parseErr := netip.ParseAddr(host); parseErr == nil {
-			if !notificationAddressAllowed(ctx, literal.Unmap()) {
-				return nil, fmt.Errorf("%w: %s", errUnsafeDestination, literal)
-			}
-		}
-		return parsed, nil
-	}
 	now := time.Now()
 	bot.dnsMu.Lock()
 	if bot.dnsCache != nil {
@@ -2269,8 +2294,8 @@ func (bot *telegramBot) sendText(ctx context.Context, config telegramRuntimeConf
 }
 
 func (bot *telegramBot) sendHTML(ctx context.Context, config telegramRuntimeConfig, chatID int64, htmlText string, replyMarkup any) error {
-	method, payload := telegramTextRequest("sendMessage", config.ChatID, chatID, 0, htmlText, replyMarkup)
-	payload["parse_mode"] = "HTML"
+	method, payload := telegramTextRequest("sendMessage", config.ChatID, chatID, 0, "", replyMarkup)
+	payload["text"], payload["parse_mode"] = truncateTelegramHTML(htmlText, telegramMessageLimit), "HTML"
 	requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return bot.call(requestContext, config, method, payload, nil)
@@ -2293,8 +2318,8 @@ func (bot *telegramBot) sendMenuPayload(ctx context.Context, config telegramRunt
 		return bot.sendText(ctx, config, chatID, text, replyMarkup)
 	}
 	method, payload := telegramTextRequest("editMessageText", config.ChatID, chatID, messageID, text, replyMarkup)
-	if parseMode != "" {
-		payload["parse_mode"] = parseMode
+	if parseMode == "HTML" {
+		payload["text"], payload["parse_mode"] = truncateTelegramHTML(text, telegramMessageLimit), parseMode
 	}
 	requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err := bot.call(requestContext, config, method, payload, nil)
@@ -2316,7 +2341,7 @@ func telegramTextRequest(method, configuredChatID string, chatID, messageID int6
 	}
 	payload := map[string]any{
 		"chat_id": target,
-		"text":    truncateTelegramText(text, 3900),
+		"text":    truncateTelegramText(text, telegramMessageLimit),
 	}
 	if method == "editMessageText" && messageID != 0 {
 		payload["message_id"] = messageID
@@ -2426,6 +2451,49 @@ func truncateTelegramText(value string, maximum int) string {
 		return value
 	}
 	return string(runes[:maximum]) + "…"
+}
+
+// truncateTelegramHTML shortens the visible text to maximum characters. Tags do
+// not count, entities count as one, and open tags are closed at the cut, so
+// Telegram can still parse the message.
+func truncateTelegramHTML(value string, maximum int) string {
+	var open []string
+	visible := 0
+	for index := 0; index < len(value); {
+		if value[index] == '<' {
+			end := strings.IndexByte(value[index:], '>')
+			if end < 0 {
+				break
+			}
+			tag := value[index+1 : index+end]
+			if strings.HasPrefix(tag, "/") {
+				if len(open) > 0 {
+					open = open[:len(open)-1]
+				}
+			} else {
+				open = append(open, tag)
+			}
+			index += end + 1
+			continue
+		}
+		if visible == maximum {
+			var result strings.Builder
+			result.WriteString(value[:index] + "…")
+			for i := len(open) - 1; i >= 0; i-- {
+				result.WriteString("</" + open[i] + ">")
+			}
+			return result.String()
+		}
+		_, size := utf8.DecodeRuneInString(value[index:])
+		if value[index] == '&' {
+			if end := strings.IndexByte(value[index:], ';'); end > 0 {
+				size = end + 1
+			}
+		}
+		visible++
+		index += size
+	}
+	return value
 }
 
 func tailDigits(value string, count int) string {

@@ -197,6 +197,7 @@ type SMSFilter struct {
 	Until     time.Time
 	BeforeID  int64
 	Limit     int
+	Offset    int // rows to skip; only ListSMSMessages uses it
 }
 
 // SMSDeliveryReport is network evidence for one submitted SMS part. The

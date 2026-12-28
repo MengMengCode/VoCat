@@ -1025,7 +1025,7 @@ func TestQQBotLatestSMSExpires(t *testing.T) {
 	if _, ok := latest.get(qqBotControlTestOpenID); ok {
 		t.Fatal("empty target found")
 	}
-	latest.set(qqBotControlTestOpenID, qqBotSMSReplyTarget{DeviceID: "EC20", Phone: "10086"})
+	latest.set(qqBotControlTestOpenID, botSMSReplyTarget{DeviceID: "EC20", Phone: "10086"})
 	if target, ok := latest.get(qqBotControlTestOpenID); !ok || target.Phone != "10086" {
 		t.Fatalf("target = %#v, %v", target, ok)
 	}

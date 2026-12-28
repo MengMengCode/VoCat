@@ -623,8 +623,8 @@ func numberAsInt(value any) int {
 
 func (s *Store) ListSMSMessages(ctx context.Context, filter SMSFilter) ([]SMSMessage, error) {
 	where, args := smsWhere(filter, "")
-	query := smsMessageSelect + where + ` ORDER BY message_time DESC, id DESC LIMIT ?`
-	args = append(args, normalizedLimit(filter.Limit))
+	query := smsMessageSelect + where + ` ORDER BY message_time DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, normalizedLimit(filter.Limit), max(filter.Offset, 0))
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list SMS messages: %w", err)
@@ -643,6 +643,17 @@ func (s *Store) ListSMSMessages(ctx context.Context, filter SMSFilter) ([]SMSMes
 		return nil, fmt.Errorf("iterate SMS messages: %w", err)
 	}
 	return values, nil
+}
+
+// CountUnreadSMS returns the number of unread received messages.
+func (s *Store) CountUnreadSMS(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sms_messages WHERE direction IN ('inbound', 'received') AND is_read = 0`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count unread SMS messages: %w", err)
+	}
+	return count, nil
 }
 
 func (s *Store) DeleteSMSMessage(ctx context.Context, id int64) error {
