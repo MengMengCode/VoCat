@@ -226,7 +226,43 @@ func (s *Server) botExecuteSMS(ctx context.Context, deviceID, phone, text string
 		}
 		return "", fmt.Errorf("SMS submission returned HTTP %d", recorder.Code)
 	}
-	return fmt.Sprintf("短信已提交。\n通道：%v\n结果：%v\n送达确认：%v", response.Data["transport"], response.Data["outcome"], response.Data["delivery_confirmed"]), nil
+	transport := fmt.Sprint(response.Data["transport"])
+	switch strings.ToLower(transport) {
+	case "vowifi", "ims":
+		transport = "VoWiFi"
+	case "cellular", "cellular_at", "modem":
+		transport = "蜂窝基站"
+	}
+	outcome, _ := response.Data["outcome"].(string)
+	partsAccepted := botJSONInt(response.Data["parts_accepted"])
+	partsTotal := botJSONInt(response.Data["parts_total"])
+	switch outcome {
+	case "partial":
+		return fmt.Sprintf("⚠️ 短信仅有 %d/%d 段被接受（通道：%s）。请勿整条重发，以免收件人收到重复分段。",
+			partsAccepted, partsTotal, transport), nil
+	case "delivered":
+		return fmt.Sprintf("短信已确认送达 %s（通道：%s）。", phone, transport), nil
+	case "accepted_unconfirmed":
+		return fmt.Sprintf("短信已提交到 %s（通道：%s，等待运营商送达确认）。", phone, transport), nil
+	case "rejected":
+		return "", errors.New("短信未被模块或 IMS 接受")
+	default:
+		if partsTotal > 0 && partsAccepted > 0 && partsAccepted < partsTotal {
+			return fmt.Sprintf("⚠️ 短信仅有 %d/%d 段被接受（通道：%s）。请勿整条重发，以免收件人收到重复分段。",
+				partsAccepted, partsTotal, transport), nil
+		}
+		delivered := ""
+		if ok, _ := response.Data["delivery_confirmed"].(bool); ok {
+			delivered = " · 已收到送达回执"
+		}
+		return fmt.Sprintf("短信已发送到 %s（通道：%s%s）", phone, transport, delivered), nil
+	}
+}
+
+// botJSONInt 读取解码后的 JSON 数字；类型不符时为 0。
+func botJSONInt(value any) int {
+	number, _ := value.(float64)
+	return int(number)
 }
 
 // botActiveICCID 返回设备当前启用的 SIM；未知时为空。
