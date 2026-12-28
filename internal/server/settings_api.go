@@ -52,7 +52,7 @@ var notificationFields = map[string]map[string]string{
 	"meow": {"nickname": "string", "url": "string", "img_url": "string"},
 	"qqbot": {
 		"app_id": "string", "app_secret": "string", "target_openid": "string",
-		"proxy": "string",
+		"proxy": "string", "control_enabled": "boolean",
 	},
 	"telegram": {
 		"bot_token": "string", "chat_id": "string", "admin_id": "string",

@@ -103,6 +103,8 @@ type Server struct {
 	// qqBotBindMu 保护 qqBotBind：当前或最近一次 QQ 机器人接收方绑定。
 	qqBotBindMu sync.Mutex
 	qqBotBind   *qqBotBindSession
+	// qqBotGateways 保证同一 QQ 机器人同时只有一条网关连接。
+	qqBotGateways qqBotGatewaySlots
 	// qqBotConfigRevision is protected by qqBotBindMu and invalidates older binding drafts.
 	qqBotConfigRevision uint64
 	// qqBotBindWork 跟踪绑定期间启动的后台协程；StopQQBotBinding 据此等待其退出。

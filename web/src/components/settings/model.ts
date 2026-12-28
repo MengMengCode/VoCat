@@ -200,6 +200,7 @@ export function formsFromNotifications(data: Partial<NotificationSettings>): Not
       appSecret: str(qqbot.appSecret),
       targetOpenid: str(qqbot.targetOpenid),
       proxy: str(qqbot.proxy),
+      controlEnabled: !!qqbot.controlEnabled,
     },
     telegram: {
       enabled: !!telegram.enabled,
@@ -369,6 +370,7 @@ export function buildQQBotPayload(form: QQBotForm) {
     appSecret: form.appSecret || "",
     targetOpenid: form.targetOpenid.trim(),
     proxy: form.proxy.trim(),
+    controlEnabled: form.controlEnabled,
   };
 }
 

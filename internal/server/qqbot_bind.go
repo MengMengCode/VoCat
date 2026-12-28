@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -340,12 +341,59 @@ func (s *Server) StopQQBotBinding() {
 	s.qqBotBindWork.Wait()
 }
 
-// startQQBotWork 在绑定锁内登记并启动后台协程；停止开始后不再启动。
-func (s *Server) startQQBotWork(work func()) {
+// startQQBotWork 在绑定锁内登记并启动后台协程；停止开始后不再启动，返回 false。
+func (s *Server) startQQBotWork(work func()) bool {
 	s.qqBotBindMu.Lock()
 	defer s.qqBotBindMu.Unlock()
-	if !s.qqBotStopping {
-		s.qqBotBindWork.Go(work)
+	if s.qqBotStopping {
+		return false
+	}
+	s.qqBotBindWork.Go(work)
+	return true
+}
+
+// qqBotGatewaySlots 保证同一 AppID 同时只有一条网关连接，由绑定码、扫码后的上线登录和远程控制共用。
+type qqBotGatewaySlots struct {
+	mu   sync.Mutex
+	held map[string]*qqBotGatewaySlot
+}
+
+type qqBotGatewaySlot struct {
+	yield    func()
+	released chan struct{}
+}
+
+// acquire 等待 appID 的连接名额，返回的函数在连接关闭后调用以释放名额。
+// preempt 为真时请当前持有者让出（调用它登记的 yield），否则等它自行结束。
+func (slots *qqBotGatewaySlots) acquire(ctx context.Context, appID string, preempt bool, yield func()) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		slots.mu.Lock()
+		holder := slots.held[appID]
+		if holder == nil {
+			if slots.held == nil {
+				slots.held = map[string]*qqBotGatewaySlot{}
+			}
+			slot := &qqBotGatewaySlot{yield: yield, released: make(chan struct{})}
+			slots.held[appID] = slot
+			slots.mu.Unlock()
+			return sync.OnceFunc(func() {
+				slots.mu.Lock()
+				delete(slots.held, appID)
+				slots.mu.Unlock()
+				close(slot.released)
+			}), nil
+		}
+		slots.mu.Unlock()
+		if preempt && holder.yield != nil {
+			holder.yield()
+		}
+		select {
+		case <-ctx.Done():
+		case <-holder.released:
+		}
 	}
 }
 
@@ -597,6 +645,24 @@ func (s *Server) completeQQBotQRBind(
 		s.runQQBotCodeBind(ctx, session, scanned, env)
 		return
 	}
+	// 保存前先取得连接名额：绑定一结束远程控制就会重连，它需要等上线登录断开后再连接。
+	onlineCtx, cancelOnline := context.WithCancel(s.qqBotWorkContext())
+	release, err := s.qqBotGateways.acquire(ctx, appID, true, cancelOnline)
+	if err != nil {
+		cancelOnline()
+		s.finishQQBotBindOnTimeout(session)
+		return
+	}
+	finishOnline := func() {
+		release()
+		cancelOnline()
+	}
+	onlineStarted := false
+	defer func() {
+		if !onlineStarted {
+			finishOnline()
+		}
+	}()
 	committed, err := s.commitQQBotBind(ctx, session, scanned, openID)
 	if err != nil {
 		s.logger.Error("save QQ bot binding", "error", err)
@@ -608,8 +674,9 @@ func (s *Server) completeQQBotQRBind(
 	}
 	s.logger.Info("QQ bot notification recipient bound", "method", "qr")
 	// 绑定会话随即结束，上线使用独立的超时。
-	s.startQQBotWork(func() {
-		ctx, cancel := context.WithTimeout(s.qqBotWorkContext(), qqBotOnlineTimeout+env.onlineHold)
+	onlineStarted = s.startQQBotWork(func() {
+		defer finishOnline()
+		ctx, cancel := context.WithTimeout(onlineCtx, qqBotOnlineTimeout+env.onlineHold)
 		defer cancel()
 		if err := bringQQBotOnline(ctx, env, appID, secret); err != nil {
 			s.logger.Warn("QQ bot could not come online after QR binding", "error", redactQQBotError(err, scanned))
@@ -726,9 +793,84 @@ func (s *Server) waitQQBotBindEvent(
 	env qqBotBindEnv,
 	appID, secret string,
 ) (qqBotBindEvent, error) {
-	token, gateway, err := connectQQBotGateway(ctx, env, appID, secret)
+	s.qqBotBindMu.Lock()
+	code := session.Code
+	s.qqBotBindMu.Unlock()
+	release, err := s.qqBotGateways.acquire(ctx, appID, true, nil)
 	if err != nil {
 		return qqBotBindEvent{}, err
+	}
+	defer release()
+	var found qqBotBindEvent
+	err = runQQBotGateway(ctx, env, appID, secret, nil, qqBotGatewayHandlers{
+		ready: func() {
+			s.updateQQBotBind(session, func(session *qqBotBindSession) {
+				session.Status = qqBotBindWaiting
+				session.Error = ""
+			})
+		},
+		dispatch: func(kind string, data json.RawMessage) bool {
+			event, ok := matchQQBotBindEvent(kind, data, code)
+			if ok {
+				found = event
+			}
+			return ok
+		},
+	})
+	if err != nil {
+		return qqBotBindEvent{}, err
+	}
+	return found, nil
+}
+
+// qqBotGatewayResume 记录可恢复的网关会话；重连时用 Resume 补收断线期间的事件。
+type qqBotGatewayResume struct {
+	SessionID string
+	Sequence  int64
+}
+
+// qqBotGatewayHandlers 是网关会话的回调：ready 在会话就绪（READY 或 RESUMED）时调用，
+// dispatch 处理其余事件，返回 true 时正常结束会话。
+type qqBotGatewayHandlers struct {
+	ready    func()
+	dispatch func(kind string, data json.RawMessage) bool
+}
+
+// errQQBotGatewaySessionInvalid 表示网关拒绝了会话（op 9），需要丢弃可恢复的会话重新登录。
+var errQQBotGatewaySessionInvalid = errors.New("QQ bot gateway rejected the session; check that the bot can receive direct messages")
+
+// errQQBotGatewayUnresponsive 表示网关没有响应（未收到 Hello 或心跳确认）。网络半断开时读取不会自行返回，
+// 需要主动断开；会话本身没有被拒绝，重连时仍可 Resume。
+var errQQBotGatewayUnresponsive = errors.New("QQ bot gateway stopped responding")
+
+// qqBotGatewayHelloTimeout 是连接建立后等待 Hello 的最长时间；之后由心跳检查连接。
+var qqBotGatewayHelloTimeout = 30 * time.Second
+
+// qqBotGatewayResumable 报告连接断开后能否用 Resume 继续会话。按开放平台文档，关闭码 4008（发送过快）
+// 和 4009（连接过期）可以恢复；4006、4007、4900–4913 以及未列出的关闭码都要重新 Identify。
+// 没有收到关闭码的断线（网络中断等）也可以恢复。
+func qqBotGatewayResumable(err error) bool {
+	switch websocket.CloseStatus(err) {
+	case -1, 4008, 4009:
+		return true
+	}
+	return false
+}
+
+// runQQBotGateway 登录一次网关并持续读取事件，直到 dispatch 返回 true（返回 nil）、
+// 连接断开或不再响应、网关要求重连或 ctx 取消。resume 非空且带有会话时先尝试 Resume，
+// 并在读取过程中更新其中的会话 ID 和序号；会话不能恢复时清空。
+// 调用方需要先通过 qqBotGateways 取得该 AppID 的连接名额；返回时连接已关闭。
+func runQQBotGateway(
+	ctx context.Context,
+	env qqBotBindEnv,
+	appID, secret string,
+	resume *qqBotGatewayResume,
+	handlers qqBotGatewayHandlers,
+) error {
+	token, gateway, err := connectQQBotGateway(ctx, env, appID, secret)
+	if err != nil {
+		return err
 	}
 	// coder/websocket 要求用 ctx 控制超时，不能设置 http.Client.Timeout。
 	dialClient := *env.client
@@ -737,31 +879,44 @@ func (s *Server) waitQQBotBindEvent(
 	conn, _, err := websocket.Dial(dialCtx, gateway, &websocket.DialOptions{HTTPClient: &dialClient})
 	cancelDial()
 	if err != nil {
-		return qqBotBindEvent{}, fmt.Errorf("QQ bot gateway connection failed: %w", unwrapURLError(err))
+		return fmt.Errorf("QQ bot gateway connection failed: %w", unwrapURLError(err))
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 
-	s.qqBotBindMu.Lock()
-	code := session.Code
-	s.qqBotBindMu.Unlock()
-
 	var sequence atomic.Int64
-	heartbeatDone := make(chan struct{})
-	defer close(heartbeatDone)
+	if resume != nil {
+		sequence.Store(resume.Sequence)
+	}
+	// connCtx 在返回时结束，或在网关没有响应时带着原因结束，使下面的读取返回。
+	connCtx, closeConn := context.WithCancelCause(ctx)
+	defer closeConn(nil)
+	helloTimer := time.AfterFunc(qqBotGatewayHelloTimeout, func() {
+		closeConn(fmt.Errorf("%w: no Hello received", errQQBotGatewayUnresponsive))
+	})
+	defer helloTimer.Stop()
+	// acknowledged 表示最近一次心跳已收到确认（op 11）。
+	var acknowledged atomic.Bool
+	acknowledged.Store(true)
 	write := func(value any) error {
 		payload, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		writeCtx, cancel := context.WithTimeout(connCtx, 10*time.Second)
 		defer cancel()
 		return conn.Write(writeCtx, websocket.MessageText, payload)
 	}
 	for {
-		_, raw, err := conn.Read(ctx)
+		_, raw, err := conn.Read(connCtx)
 		if err != nil {
-			return qqBotBindEvent{}, fmt.Errorf("QQ bot gateway closed: %w", err)
+			if resume != nil && !qqBotGatewayResumable(err) {
+				*resume = qqBotGatewayResume{}
+			}
+			if cause := context.Cause(connCtx); errors.Is(cause, errQQBotGatewayUnresponsive) && websocket.CloseStatus(err) == -1 {
+				return cause
+			}
+			return fmt.Errorf("QQ bot gateway closed: %w", err)
 		}
 		var frame qqBotGatewayFrame
 		if json.Unmarshal(raw, &frame) != nil {
@@ -769,17 +924,27 @@ func (s *Server) waitQQBotBindEvent(
 		}
 		if frame.S != nil {
 			sequence.Store(*frame.S)
+			if resume != nil {
+				resume.Sequence = *frame.S
+			}
 		}
 		switch frame.Op {
 		case 10: // Hello
+			helloTimer.Stop()
 			var hello struct {
 				HeartbeatInterval int64 `json:"heartbeat_interval"`
 			}
 			_ = json.Unmarshal(frame.D, &hello)
-			if err := write(map[string]any{"op": 2, "d": map[string]any{
+			login := map[string]any{"op": 2, "d": map[string]any{
 				"token": "QQBot " + token, "intents": qqBotGatewayIntents, "shard": []int{0, 1},
-			}}); err != nil {
-				return qqBotBindEvent{}, err
+			}}
+			if resume != nil && resume.SessionID != "" {
+				login = map[string]any{"op": 6, "d": map[string]any{
+					"token": "QQBot " + token, "session_id": resume.SessionID, "seq": resume.Sequence,
+				}}
+			}
+			if err := write(login); err != nil {
+				return err
 			}
 			if hello.HeartbeatInterval > 0 {
 				interval := time.Duration(hello.HeartbeatInterval) * time.Millisecond
@@ -788,31 +953,54 @@ func (s *Server) waitQQBotBindEvent(
 					defer ticker.Stop()
 					for {
 						select {
-						case <-ctx.Done():
-							return
-						case <-heartbeatDone:
+						case <-connCtx.Done():
 							return
 						case <-ticker.C:
-							_ = write(map[string]any{"op": 1, "d": sequence.Load()})
+						}
+						// 上一次心跳到现在仍未确认，说明连接已经失效。
+						if !acknowledged.Swap(false) {
+							closeConn(fmt.Errorf("%w: heartbeat was not acknowledged", errQQBotGatewayUnresponsive))
+							return
+						}
+						if err := write(map[string]any{"op": 1, "d": sequence.Load()}); err != nil {
+							closeConn(fmt.Errorf("%w: send heartbeat: %w", errQQBotGatewayUnresponsive, err))
+							return
 						}
 					}
 				}()
 			}
+		case 11: // Heartbeat ACK
+			acknowledged.Store(true)
 		case 7: // Reconnect
-			return qqBotBindEvent{}, errors.New("QQ bot gateway requested a reconnect")
-		case 9: // Invalid Session：通常是令牌无效或缺少事件权限。
+			return errors.New("QQ bot gateway requested a reconnect")
+		case 9: // Invalid Session：通常是令牌无效、会话过期或缺少事件权限。
 			qqBotTokens.invalidate(env.endpoints.TokenURL, appID, token)
-			return qqBotBindEvent{}, errors.New("QQ bot gateway rejected the session; check that the bot can receive direct messages")
+			if resume != nil {
+				*resume = qqBotGatewayResume{}
+			}
+			return errQQBotGatewaySessionInvalid
 		case 0: // Dispatch
-			if frame.T == "READY" {
-				s.updateQQBotBind(session, func(session *qqBotBindSession) {
-					session.Status = qqBotBindWaiting
-					session.Error = ""
-				})
+			switch frame.T {
+			case "READY":
+				if resume != nil {
+					var ready struct {
+						SessionID string `json:"session_id"`
+					}
+					_ = json.Unmarshal(frame.D, &ready)
+					resume.SessionID = ready.SessionID
+				}
+				if handlers.ready != nil {
+					handlers.ready()
+				}
+				continue
+			case "RESUMED":
+				if handlers.ready != nil {
+					handlers.ready()
+				}
 				continue
 			}
-			if event, ok := matchQQBotBindEvent(frame.T, frame.D, code); ok {
-				return event, nil
+			if handlers.dispatch != nil && handlers.dispatch(frame.T, frame.D) {
+				return nil
 			}
 		}
 	}
@@ -943,23 +1131,5 @@ func (s *Server) saveQQBotBinding(ctx context.Context, config map[string]any, op
 
 // replyQQBotBind 以被动回复的方式告知用户绑定已完成。
 func replyQQBotBind(ctx context.Context, env qqBotBindEnv, appID, secret string, event qqBotBindEvent) error {
-	token, err := qqBotTokens.get(ctx, env.client, env.endpoints.TokenURL, appID, secret)
-	if err != nil {
-		return err
-	}
-	payload, err := json.Marshal(map[string]any{
-		"content": qqBotBindReply, "msg_type": 0, "msg_id": event.MessageID, "msg_seq": 1,
-	})
-	if err != nil {
-		return err
-	}
-	endpoint := strings.TrimRight(env.endpoints.APIBase, "/") + "/v2/users/" + url.PathEscape(event.OpenID) + "/messages"
-	status, reply, err := postQQBotMessage(ctx, env.client, endpoint, token, payload)
-	if err != nil {
-		return err
-	}
-	if status < 200 || status >= 300 || reply.errorCode() != 0 {
-		return fmt.Errorf("%w: QQ bot HTTP %d%s", errProviderRejected, status, reply.describe(event.OpenID))
-	}
-	return nil
+	return replyQQBotMessage(ctx, env, appID, secret, event.OpenID, event.MessageID, 1, qqBotBindReply)
 }
