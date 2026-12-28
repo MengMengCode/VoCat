@@ -507,6 +507,7 @@ export interface NotificationSettings {
     appSecret: string;
     targetOpenid: string;
     proxy: string;
+    controlEnabled: boolean;
   }>;
   telegram: NotificationConfig;
   webhook: NotificationConfig;
