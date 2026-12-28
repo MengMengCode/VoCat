@@ -28,7 +28,7 @@ export function EsimChipHeader(props: EsimChipHeaderProps) {
           </div>
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-bold text-gray-900 dark:text-white sm:text-base">{chipInfo.skuName || "eUICC"}</div>
-            <div className="truncate font-mono text-[11px] text-gray-500 dark:text-gray-400 sm:text-xs">
+            <div className={cx("font-mono text-[11px] text-gray-500 dark:text-gray-400 sm:text-xs", props.showSensitive ? "break-all" : "truncate")}>
               {chipInfo.firmware ? <>{t("固件")} {chipInfo.firmware}</> : null}
               {chipInfo.serialNumber ? (
                 <>

@@ -282,6 +282,8 @@ export const EN_DICT: Record<string, string> = {
   "Profile 绑定": "Profile Bindings",
   "添加 Profile 绑定": "Add Profile Bindings",
   "SIM / Profile 绑定": "SIM / Profile Bindings",
+  "绑定": "Bindings",
+  "执行": "Run",
   "添加 SIM / Profile 绑定": "Add SIM / Profile Bindings",
   "VoWiFi 会按当前 ICCID 选择代理。实体 SIM 和 eSIM Profile 都可以绑定；同一 ICCID 只能绑定一个代理。":
     "VoWiFi selects its proxy by the active ICCID. Both physical SIMs and eSIM profiles can be bound, and each ICCID can use only one proxy.",

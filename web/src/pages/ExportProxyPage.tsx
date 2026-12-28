@@ -220,6 +220,7 @@ export default function ExportProxyPage() {
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
                     <span>{device?.name || config.deviceId} ({config.interface})</span>
                     <span className="font-mono">{status?.listen || `${config.listenHost}:${config.listenPort}`}</span>
+                    <span className="break-all">{t("认证")}: {config.authEnabled ? config.username : t("无")}</span>
                     <span className={status?.running ? "font-medium text-green-600" : status?.error ? "font-medium text-red-500" : "text-gray-400"}>
                       {status?.running ? t("运行中") : status?.error ? t("错误") : t("已停用")}
                     </span>

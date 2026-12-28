@@ -43,7 +43,7 @@ export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen
           <div className="flex min-w-0 items-center gap-3">
             <img src={deviceTypeImage(device.deviceType)} alt="" className="h-10 w-10 flex-shrink-0 object-contain" />
             <div className="min-w-0">
-              <h3 className="truncate text-base font-bold text-gray-800 dark:text-gray-100">{device.name || device.id}</h3>
+              <h3 className="break-words text-base font-bold text-gray-800 dark:text-gray-100">{device.name || device.id}</h3>
               <div className="mt-0.5 flex items-center gap-1.5">
                 <StatusDot tone={device.healthy ? "success" : "danger"} size="md" animated={device.healthy} />
                 <span className={cx("text-xs font-medium", device.healthy ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400")}>

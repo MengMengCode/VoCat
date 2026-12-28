@@ -312,7 +312,10 @@ export function CardPolicyAPN({ deviceId, iccid, policy, deviceOnline, onSaved }
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-gray-500 dark:text-gray-400">
                     <span>{protocolLabel(row.ipVersion)}</span>
                     {row.roamingIPVersion ? <span>{t("漫游")}: {protocolLabel(row.roamingIPVersion)}</span> : null}
-                    {row.username ? <span>{row.username}{row.hasPassword ? ` (${t("已设密码")})` : ""}</span> : null}
+                    {row.username ? <span className="break-all">{row.username}</span> : null}
+                    {row.hasPassword ? <span>{t("已设密码")}</span> : null}
+                    {row.authType && row.authType !== "NONE" ? <span>{row.authType.replace("PAP_OR_CHAP", "PAP / CHAP")}</span> : null}
+                    {row.proxy ? <span className="break-all">Proxy: {row.proxy}</span> : null}
                     {row.mcc || row.mnc ? <span>{row.mcc || "—"}/{row.mnc || "—"}</span> : null}
                   </div>
                   <div className="flex flex-nowrap items-center gap-1.5">

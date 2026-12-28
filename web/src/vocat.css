@@ -498,17 +498,19 @@ html.dark .glass-modal {
 }
 
 /* ---- Mobile polish (scoped to narrow viewports; desktop untouched) ---- */
-.no-scrollbar {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  -webkit-overflow-scrolling: touch;
-}
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-
 @media (max-width: 767px) {
+  /* Desktop keeps the scrollbar: mouse users need it to reach overflowing tabs. */
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
   /* Prevent iOS Safari auto-zoom when focusing form fields on touch devices. */
+  input:not([type]),
   input[type="text"],
   input[type="password"],
   input[type="search"],
