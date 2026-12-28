@@ -68,7 +68,7 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
             <div className="text-xs text-gray-500 dark:text-gray-400">{t("配置存储在数据库中，部分字段可能需要重启生效")}</div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
           <Button variant="danger" loading={deleting} onClick={onDelete} className="!border-0" icon={<DeleteRegular />}>
             {t("删除设备")}
           </Button>
@@ -129,8 +129,8 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
 			<Input type="password" value={editConfig.simPin || ""} onChange={(e) => onEditConfig({ ...editConfig, simPin: e.target.value })} maxLength={8} inputMode="numeric" placeholder={t("留空表示不修改；仅在 SIM 启用 PIN 时填写")} />
 		  </Field> : null}
           <div className="ui-panel-muted space-y-2 p-3">
-            <div className="flex items-center justify-between">
-              <div>
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
                 <div className="text-sm font-bold text-gray-800 dark:text-gray-100">{t("设备运行模式")}</div>
                 <div className="text-xs text-gray-500 dark:text-gray-400">
                   {isQmi
@@ -143,7 +143,7 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
               <Select
                 value={editConfig.deviceBackend}
                 onChange={(v) => onEditConfig({ ...editConfig, deviceBackend: v as DeviceConfig["deviceBackend"] })}
-                className="w-[120px]"
+                className="w-full shrink-0 sm:w-[120px]"
                 placeholder="AT"
 				disabled={isQmi || isMbim || isReader}
                 options={backendOptions}

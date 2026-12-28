@@ -15,9 +15,21 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const SIZE: Record<ButtonSize, string> = {
-  small: "h-6 px-[11px] text-xs",
-  default: "h-8 px-[15px] text-sm",
-  large: "h-10 px-[19px] text-sm",
+  small: "h-6 px-2 text-xs sm:px-[11px]",
+  default: "h-8 px-2.5 text-xs sm:px-[15px] sm:text-sm",
+  large: "h-10 px-4 text-sm sm:px-[19px]",
+};
+
+const ICON_ONLY_SIZE: Record<ButtonSize, string> = {
+  small: "h-6 w-6 px-0 text-xs",
+  default: "h-8 w-8 px-0 text-sm",
+  large: "h-10 w-10 px-0 text-sm",
+};
+
+const TEXT_SIZE: Record<ButtonSize, string> = {
+  small: "h-6 px-1.5 text-xs",
+  default: "h-8 px-2 text-xs sm:text-sm",
+  large: "h-10 px-2.5 text-sm",
 };
 
 const SOLID: Record<string, string> = {
@@ -63,6 +75,8 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   const isText = variant === "text";
   const isDefault = variant === "default";
   const isDisabled = disabled || loading;
+  const isIconOnly = !children && (!!icon || loading);
+  const sizeClass = isIconOnly ? ICON_ONLY_SIZE[size] : isText ? TEXT_SIZE[size] : SIZE[size];
 
   const variantClass = isText
     ? "border-transparent bg-transparent text-[#0ea5e9] hover:bg-black/5 dark:hover:bg-white/10 shadow-none"
@@ -78,11 +92,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       type={type}
       disabled={isDisabled}
       className={cx(
-        "inline-flex select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border font-medium outline-none transition-all duration-150",
+        "inline-flex select-none items-center justify-center gap-1 whitespace-nowrap rounded-lg border font-medium outline-none transition-all duration-150 sm:gap-1.5",
         "focus-visible:ring-2 focus-visible:ring-[#0ea5e9]/50 focus-visible:ring-offset-1 dark:focus-visible:ring-offset-gray-950",
         "active:translate-y-px disabled:cursor-not-allowed disabled:opacity-60",
-        SIZE[size],
-        isText && "px-2 shadow-none",
+        sizeClass,
+        isText && "shadow-none",
         block && "w-full",
         variantClass,
         className,

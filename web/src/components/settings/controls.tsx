@@ -199,7 +199,7 @@ export function SegmentedTabs({
   disabled?: boolean;
 }) {
   return (
-    <div className="mb-6 inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-xl bg-gray-100 p-1 dark:bg-white/5">
+    <div className="no-scrollbar mb-5 flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-xl bg-gray-100 p-1 dark:bg-white/5 sm:mb-6 sm:inline-flex sm:w-auto">
       {tabs.map((tab) => {
         const active = tab.key === value;
         return (
@@ -210,7 +210,7 @@ export function SegmentedTabs({
             aria-pressed={active}
             onClick={() => onChange(tab.key)}
             className={cx(
-              "h-[38px] shrink-0 whitespace-nowrap rounded-lg px-5 text-sm font-medium outline-none transition-all duration-300",
+              "h-[36px] shrink-0 whitespace-nowrap rounded-lg px-3.5 text-sm font-medium outline-none transition-all duration-300 sm:h-[38px] sm:px-5",
               "disabled:cursor-not-allowed disabled:opacity-50",
               active
                 ? "bg-white font-semibold text-[#0ea5e9] shadow-[0_1px_4px_rgba(0,0,0,0.05),0_2px_8px_rgba(0,0,0,0.03)] dark:bg-white/10 dark:text-[#7dd3fc]"

@@ -659,17 +659,17 @@ export default function SmsPage() {
   useEffect(() => () => clearLongPress(), [clearLongPress]);
 
   return (
-    <div ref={pageRef} className="sms-page flex h-[calc(100vh-140px)] flex-col">
+    <div ref={pageRef} className="sms-page flex h-[calc(100dvh-116px)] min-h-[460px] flex-col sm:h-[calc(100dvh-140px)]">
       <PageHeader
         title={t("短信功能检测")}
         subtitle={t("通过收发测试验证模组 SMS 收发功能是否正常")}
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <RefreshButton loading={contactsLoading} onClick={refreshAll} />
-            <Button onClick={() => setExportOpen(true)} icon={<ArrowDownloadRegular />}>
+          <div className="flex w-full flex-nowrap items-center gap-1.5 sm:w-auto sm:gap-2">
+            <RefreshButton loading={contactsLoading} onClick={refreshAll} className="shrink-0" />
+            <Button onClick={() => setExportOpen(true)} className="flex-1 sm:flex-none" icon={<ArrowDownloadRegular />}>
               {t("导出短信")}
             </Button>
-            <Button variant="primary" onClick={openNewSms} className="font-bold !border-0" icon={<AddRegular />}>
+            <Button variant="primary" onClick={openNewSms} className="flex-1 font-bold !border-0 sm:flex-none" icon={<AddRegular />}>
               {t("发送测试短信")}
             </Button>
           </div>

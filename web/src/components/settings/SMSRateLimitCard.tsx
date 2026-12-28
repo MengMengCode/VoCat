@@ -23,7 +23,7 @@ export function SMSRateLimitCard({
   const { lang } = useI18n();
   const zh = lang === "zh";
   return (
-    <div className="ui-card group relative overflow-hidden p-8">
+    <div className="ui-card group relative overflow-hidden p-4 sm:p-8">
       <CardDecor />
       <div className="relative z-10 mb-6 flex items-center gap-3">
         <CardIcon>

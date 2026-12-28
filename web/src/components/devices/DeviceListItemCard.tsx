@@ -34,7 +34,7 @@ export function DeviceListItemCard({ device, selected, statusText, onSelect }: D
             </div>
             <div className="mt-1 truncate text-xs text-gray-400">{statusText}</div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <StatusDot tone={meta.tone} size="sm" animated={meta.animated} />
             <Tag type={meta.tag}>{meta.label}</Tag>
           </div>

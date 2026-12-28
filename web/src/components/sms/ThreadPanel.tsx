@@ -117,11 +117,11 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-col">
-      <div className="flex items-center justify-between gap-3 border-b border-gray-100 p-4 dark:border-white/10">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between gap-2 border-b border-gray-100 p-3 dark:border-white/10 sm:gap-3 sm:p-4">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             {isMobile && activeThread ? (
-              <Button variant="text" onClick={onBack}>
+              <Button variant="text" size="small" onClick={onBack} className="shrink-0 !px-1.5">
                 {t("返回")}
               </Button>
             ) : null}
@@ -130,29 +130,29 @@ export function ThreadPanel(props: ThreadPanelProps) {
             </div>
           </div>
           {activeThread && (headerMeta.subscription || headerMeta.deviceLabel) ? (
-            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-400">
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-gray-400 sm:gap-2">
               {headerMeta.subscription && subAccent ? (
                 <span
                   className={cx(
-                    "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium",
+                    "inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium",
                     subAccent.badge,
                   )}
                 >
                   <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", subAccent.dot)} />
-                  <span>{tf("本机：{phone}", { phone: headerMeta.subscription.label })}</span>
+                  <span className="truncate">{tf("本机：{phone}", { phone: headerMeta.subscription.label })}</span>
                 </span>
               ) : null}
               {headerMeta.deviceLabel ? (
-                <span>{tf("设备：{device}", { device: headerMeta.deviceLabel })}</span>
+                <span className="truncate">{tf("设备：{device}", { device: headerMeta.deviceLabel })}</span>
               ) : null}
             </div>
           ) : (
-            <div className="mt-1 text-xs text-gray-400">{fallbackSubtitle}</div>
+            <div className="mt-1 truncate text-xs text-gray-400">{fallbackSubtitle}</div>
           )}
         </div>
         {activeThread ? (
-          <div className="flex items-center gap-2">
-            <Button variant="text" onClick={onScrollToBottom}>
+          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+            <Button variant="text" size="small" onClick={onScrollToBottom}>
               {t("最新")}
             </Button>
           </div>
@@ -160,7 +160,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
       </div>
       {activeThread ? (
         <div ref={detailRef} onScroll={onDetailScroll} className="sms-detail-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className="space-y-5 p-5">
+          <div className="space-y-4 p-3 sm:space-y-5 sm:p-5">
             {canLoadMore ? (
               <div className="flex justify-center">
                 <Button variant="text" loading={loadingMore} onClick={onLoadMore}>
@@ -213,7 +213,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
 <div
   className={cx(
     // pre-wrap keeps the line breaks senders type; normal white-space would fold them into spaces.
-    "whitespace-pre-wrap break-words rounded-2xl border px-5 py-4 text-sm leading-[1.75] shadow-sm",
+    "whitespace-pre-wrap break-words rounded-2xl border px-3.5 py-2.5 text-sm leading-[1.7] shadow-sm sm:px-5 sm:py-4 sm:leading-[1.75]",
     outbound
       ? "border-indigo-100 bg-indigo-50 text-gray-800 dark:border-indigo-500/20 dark:bg-indigo-500/10 dark:text-gray-100"
       : "border-gray-100 bg-white/90 text-gray-700 dark:border-white/10 dark:bg-white/5 dark:text-gray-200",
@@ -243,11 +243,11 @@ export function ThreadPanel(props: ThreadPanelProps) {
         </div>
       )}
 {activeThread ? (
-  <div className="border-t border-gray-100 p-4 dark:border-white/10">
-    <div className="mb-2 text-left text-[11px] text-gray-400">
+  <div className="border-t border-gray-100 p-3 dark:border-white/10 sm:p-4">
+    <div className="mb-1.5 text-left text-[11px] text-gray-400 sm:mb-2">
       {tf("{encoding} · 预计 {parts} 段 · {length} 字", { encoding: composerInfo.encoding, parts: composerInfo.parts, length: composerLength })}
     </div>
-    <div className="flex items-end gap-3">
+    <div className="flex items-end gap-2 sm:gap-3">
       <Textarea
         ref={composerRef}
         value={composer}
@@ -255,9 +255,9 @@ export function ThreadPanel(props: ThreadPanelProps) {
         onKeyDown={onComposerKeyDown}
         placeholder={t("回复（Enter 发送）")}
         rows={1}
-        className="max-h-40 resize-none [field-sizing:content]"
+        className="min-w-0 flex-1 max-h-40 resize-none [field-sizing:content]"
       />
-      <Button variant="primary" loading={sending} onClick={onSend} className="!border-0 self-end" icon={<SendRegular />}>
+      <Button variant="primary" loading={sending} onClick={onSend} className="!border-0 shrink-0 self-end" icon={<SendRegular />}>
         {t("发送")}
       </Button>
     </div>

@@ -38,12 +38,12 @@ export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen
       className="ui-card ui-card-hover group relative block w-full overflow-hidden text-left transition-all duration-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-gray-950"
     >
       <div className="absolute right-0 top-0 -mr-8 -mt-8 h-32 w-32 rounded-bl-full bg-gradient-to-br from-indigo-500/10 to-indigo-400/10 transition-transform group-hover:scale-150" />
-      <div className="relative z-10 p-6">
-        <div className="mb-6 flex items-start justify-between">
-          <div className="flex items-center gap-3">
+      <div className="relative z-10 p-4 sm:p-6">
+        <div className="mb-4 flex items-start justify-between gap-2 sm:mb-6">
+          <div className="flex min-w-0 items-center gap-3">
             <img src={deviceTypeImage(device.deviceType)} alt="" className="h-10 w-10 flex-shrink-0 object-contain" />
-            <div>
-              <h3 className="text-base font-bold text-gray-800 dark:text-gray-100">{device.name || device.id}</h3>
+            <div className="min-w-0">
+              <h3 className="truncate text-base font-bold text-gray-800 dark:text-gray-100">{device.name || device.id}</h3>
               <div className="mt-0.5 flex items-center gap-1.5">
                 <StatusDot tone={device.healthy ? "success" : "danger"} size="md" animated={device.healthy} />
                 <span className={cx("text-xs font-medium", device.healthy ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400")}>
