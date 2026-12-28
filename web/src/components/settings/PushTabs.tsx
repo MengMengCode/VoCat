@@ -652,9 +652,8 @@ export function QQBotTab({
           </Button>
         }
       />
-      <OneWayNotificationHint />
       <div className="mb-4 rounded-lg bg-gray-50 px-3 py-2 text-xs leading-5 text-gray-500 dark:bg-gray-800/60 dark:text-gray-400">
-        {t("通过 QQ 开放平台官方机器人私聊推送。QQ 限制机器人主动消息，被拒绝时会在测试结果和日志中显示。")}
+        {t("通过 QQ 开放平台官方机器人私聊推送新短信和自动任务结果。开启远程控制后，绑定的 QQ 账号还可以私聊机器人管理设备。")}
       </div>
 
       {maintaining ? (
@@ -677,6 +676,22 @@ export function QQBotTab({
                 className="font-mono"
               />
             </Field>
+            <div className="space-y-1">
+              <label className="block text-xs font-bold uppercase tracking-wider text-gray-500">{t("允许远程控制")}</label>
+              <div className="flex h-10 items-center">
+                <Switch
+                  ariaLabel={t("允许远程控制")}
+                  checked={value.controlEnabled}
+                  onChange={(controlEnabled) => onChange({ controlEnabled })}
+                  disabled={syncing}
+                />
+              </div>
+              <div className="text-xs leading-5 text-gray-500 dark:text-gray-400">
+                {value.controlEnabled
+                  ? t("绑定的 QQ 账号可私聊机器人发送 /help 查看命令：查询状态、切换 eSIM、发送和回复短信、接听或挂断来电、AT 指令、USSD 与 VoWiFi。切换 eSIM、发短信、AT 指令和开关 VoWiFi 需要回复确认码。只能操作本渠道选择的设备。")
+                  : t("关闭时机器人只推送通知，不响应任何私聊命令。")}
+              </div>
+            </div>
           </div>
         </div>
       ) : (

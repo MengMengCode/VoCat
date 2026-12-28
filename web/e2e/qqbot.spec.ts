@@ -22,7 +22,7 @@ async function mockSettings(page: Page, options: {
 }) {
   await page.context().addInitScript(() => localStorage.setItem("vocat_disclaimer_agreed_at", String(Date.now())));
   let current = options.initial;
-  const calls = { reads: 0, starts: 0, cancels: [] as string[], settings: 0 };
+  const calls = { reads: 0, starts: 0, cancels: [] as string[], settings: 0, saves: [] as Record<string, unknown>[] };
   await page.route("**/api/**", async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -50,6 +50,10 @@ async function mockSettings(page: Page, options: {
           data = { status: "canceled" };
         } else if (result?.data) current = result.data;
       }
+    } else if (path === "/api/settings/notifications" && request.method() !== "GET") {
+      const body = request.postDataJSON() as { qqbot?: Record<string, unknown> };
+      calls.saves.push(body.qqbot || {});
+      data = body;
     } else if (path === "/api/settings/notifications") {
       calls.settings++;
       data = { qqbot: options.notifications ? await options.notifications(calls.settings) : credentials };
@@ -162,4 +166,18 @@ test("reloads committed credentials when binding finished during page loading", 
   await page.getByRole("button", { name: "清空配置重新绑定", exact: true }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "清空并重新绑定", exact: true }).click();
   await expect.poll(() => calls.starts).toBe(1);
+});
+
+test("saves the remote control switch for a bound QQ bot", async ({ page }) => {
+  const bound = { ...credentials, enabled: true, target_openid: "OPENID_1" };
+  const calls = await mockSettings(page, { initial: null, notifications: () => bound });
+  await openQQSettings(page);
+  const toggle = page.getByRole("switch", { name: "允许远程控制", exact: true });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByText("关闭时机器人只推送通知，不响应任何私聊命令。")).toBeVisible();
+  await toggle.click();
+  await expect(page.getByText(/发送 \/help 查看命令/)).toBeVisible();
+  await page.getByRole("button", { name: "保存通知配置", exact: true }).click();
+  await expect.poll(() => calls.saves.length).toBe(1);
+  expect(calls.saves[0].control_enabled).toBe(true);
 });

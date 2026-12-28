@@ -214,11 +214,12 @@ test("uses the same Bark encryption key and clear action for save and test", () 
 
 test("round-trips QQ Bot and clears only its secret on request", () => {
   const forms = formsFromNotifications({
-    qqbot: { enabled: true, appId: " 102000001 ", appSecret: "********", targetOpenid: " OPENID_1 ", proxy: "", deviceIds: ["a"] },
+    qqbot: { enabled: true, appId: " 102000001 ", appSecret: "********", targetOpenid: " OPENID_1 ", proxy: "", controlEnabled: true, deviceIds: ["a"] },
   });
   assert.deepEqual(buildNotificationsPayload(forms).qqbot, {
-    enabled: true, appId: "102000001", appSecret: "********", targetOpenid: "OPENID_1", proxy: "", deviceIds: ["a"],
+    enabled: true, appId: "102000001", appSecret: "********", targetOpenid: "OPENID_1", proxy: "", controlEnabled: true, deviceIds: ["a"],
   });
+  assert.equal(formsFromNotifications({ qqbot: {} }).qqbot.controlEnabled, false);
   assert.equal(Object.hasOwn(formsFromNotifications({ qqbot: { targetType: "group" } }).qqbot, "targetType"), false);
   assert.equal(Object.hasOwn(buildNotificationsPayload(forms).qqbot, "clearSecrets"), false);
   forms.qqbot.appSecret = "";

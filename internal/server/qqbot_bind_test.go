@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -29,8 +30,22 @@ type qqBotFakeGateway struct {
 	mu       sync.Mutex
 	identify map[string]any
 	replies  []map[string]any
+	// logins 记录每次连接的登录帧（op 2 Identify 或 op 6 Resume）；active 是当前连接数。
+	logins     []map[string]any
+	loginTimes []time.Time
+	active     int
+	// resumeClose 非零时网关用该关闭码拒绝 Resume。
+	resumeClose websocket.StatusCode
 	// invalidSession 为真时网关在 Identify 后返回 op 9。
 	invalidSession bool
+	// connects 是建立过的连接数，heartbeats 是收到的心跳数。
+	connects   int
+	heartbeats int
+	// heartbeatInterval 是 Hello 中的心跳间隔（毫秒）；ignoreHeartbeats 为真时不确认心跳；
+	// silent 为真时连接后什么都不发。
+	heartbeatInterval int
+	ignoreHeartbeats  bool
+	silent            bool
 	// 扫码绑定：每个任务的密钥、轮询次数，以及决定轮询结果的函数。
 	qrKeys   map[string][]byte
 	qrTasks  int
@@ -41,7 +56,7 @@ type qqBotFakeGateway struct {
 func newQQBotFakeGateway(t *testing.T) *qqBotFakeGateway {
 	t.Helper()
 	gateway := &qqBotFakeGateway{
-		t: t, events: make(chan qqBotGatewayFrame, 4),
+		t: t, events: make(chan qqBotGatewayFrame, 4), heartbeatInterval: 5000,
 		qrKeys: map[string][]byte{}, qrPolls: map[string]int{},
 	}
 	gateway.server = httptest.NewServer(http.HandlerFunc(gateway.serve))
@@ -137,12 +152,25 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 		return
 	}
 	defer conn.CloseNow()
+	gateway.mu.Lock()
+	gateway.active++
+	gateway.connects++
+	gateway.mu.Unlock()
+	defer func() {
+		gateway.mu.Lock()
+		gateway.active--
+		gateway.mu.Unlock()
+	}()
 	ctx := r.Context()
 	send := func(frame qqBotGatewayFrame) {
 		payload, _ := json.Marshal(frame)
 		_ = conn.Write(ctx, websocket.MessageText, payload)
 	}
-	send(qqBotGatewayFrame{Op: 10, D: json.RawMessage(`{"heartbeat_interval":20}`)})
+	if gateway.silent {
+		_, _, _ = conn.Read(ctx)
+		return
+	}
+	send(qqBotGatewayFrame{Op: 10, D: json.RawMessage(fmt.Sprintf(`{"heartbeat_interval":%d}`, gateway.heartbeatInterval))})
 	_, raw, err := conn.Read(ctx)
 	if err != nil {
 		return
@@ -154,20 +182,44 @@ func (gateway *qqBotFakeGateway) serveWebSocket(w http.ResponseWriter, r *http.R
 	_ = json.Unmarshal(raw, &identify)
 	gateway.mu.Lock()
 	gateway.identify = identify.D
+	gateway.logins = append(gateway.logins, map[string]any{"op": identify.Op, "d": identify.D})
+	gateway.loginTimes = append(gateway.loginTimes, time.Now())
 	gateway.mu.Unlock()
+	if identify.Op == 6 && gateway.resumeClose != 0 {
+		_ = conn.Close(gateway.resumeClose, "")
+		return
+	}
 	if gateway.invalidSession {
 		send(qqBotGatewayFrame{Op: 9, D: json.RawMessage(`false`)})
 		return
 	}
 	sequence := int64(1)
-	send(qqBotGatewayFrame{Op: 0, S: &sequence, T: "READY", D: json.RawMessage(`{"session_id":"s"}`)})
+	if identify.Op == 6 {
+		if resumed, ok := identify.D["seq"].(float64); ok {
+			sequence = int64(resumed) + 1
+		}
+		send(qqBotGatewayFrame{Op: 0, S: &sequence, T: "RESUMED", D: json.RawMessage(`""`)})
+	} else {
+		send(qqBotGatewayFrame{Op: 0, S: &sequence, T: "READY", D: json.RawMessage(`{"session_id":"s"}`)})
+	}
 	// 后台读取心跳，避免阻塞客户端写入；连接关闭时通知下面的循环退出。
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
 		for {
-			if _, _, err := conn.Read(ctx); err != nil {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
 				return
+			}
+			var frame qqBotGatewayFrame
+			if json.Unmarshal(raw, &frame) != nil || frame.Op != 1 {
+				continue
+			}
+			gateway.mu.Lock()
+			gateway.heartbeats++
+			gateway.mu.Unlock()
+			if !gateway.ignoreHeartbeats {
+				send(qqBotGatewayFrame{Op: 11})
 			}
 		}
 	}()
@@ -533,6 +585,98 @@ func TestQQBotQRBindRejectsUndecryptableSecret(t *testing.T) {
 	waitQQBotBind(t, api, qqBotBindFailed)
 	if _, err := api.database.NotificationSetting(context.Background(), "qqbot"); err == nil {
 		t.Fatal("failed binding saved a setting")
+	}
+}
+
+func TestQQBotGatewaySlotsAllowOneConnectionPerBot(t *testing.T) {
+	var slots qqBotGatewaySlots
+	ctx := context.Background()
+	yielded := make(chan struct{})
+	release, err := slots.acquire(ctx, "1", false, func() { close(yielded) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 其他机器人不受影响。
+	other, err := slots.acquire(ctx, "2", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+
+	// 不抢占时只等待，ctx 结束后放弃，也不会请持有者让出。
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := slots.acquire(waitCtx, "1", false, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting acquire = %v", err)
+	}
+	select {
+	case <-yielded:
+		t.Fatal("a waiting acquire asked the holder to yield")
+	default:
+	}
+
+	// 抢占时请持有者让出，但要等它释放之后才能取得。
+	acquired := make(chan func(), 1)
+	go func() {
+		next, err := slots.acquire(ctx, "1", true, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		acquired <- next
+	}()
+	select {
+	case <-yielded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a preempting acquire did not ask the holder to yield")
+	}
+	select {
+	case <-acquired:
+		t.Fatal("acquired before the holder released")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	release() // 重复释放不影响新的持有者。
+	next := <-acquired
+	if _, held := slots.held["1"]; !held {
+		t.Fatal("a repeated release dropped the new holder")
+	}
+	next()
+}
+
+// 扫码后的上线登录断开之前，远程控制不能用同一个机器人建立第二条连接。
+func TestQQBotControlWaitsForOnlineLoginAfterQRBind(t *testing.T) {
+	const hold = 300 * time.Millisecond
+	gateway := newQQBotFakeGateway(t)
+	useQQBotControlPollInterval(t)
+	environment := qqBotBindEnvironment
+	qqBotBindEnvironment = func(ctx context.Context, config map[string]any) (qqBotBindEnv, error) {
+		env, err := environment(ctx, config)
+		env.onlineHold = hold
+		return env, err
+	}
+	t.Cleanup(func() { qqBotBindEnvironment = environment })
+	gateway.qrResult = func(_ string, _ int, key []byte) map[string]any {
+		return map[string]any{
+			"status": qqBotQRCompleted, "bot_appid": qqBotTestAppID,
+			"bot_encrypt_secret": sealQQBotSecret(t, key, qqBotTestSecret), "user_openid": qqBotControlTestOpenID,
+		}
+	}
+	api := newSettingsAPITest(t)
+	// 已开启远程控制但还没有绑定接收方：绑定完成后远程控制立即满足连接条件。
+	saveQQBotControlSetting(t, api.database, map[string]any{"target_openid": ""})
+	ctx, cancel := context.WithCancel(context.Background())
+	api.server.StartQQBotControl(ctx)
+	t.Cleanup(func() {
+		cancel()
+		api.server.StopQQBotBinding()
+	})
+	beginQQBotBind(t, api, `{"mode":"qr"}`)
+	waitQQBotBind(t, api, qqBotBindBound)
+	waitQQBotGateway(t, gateway, func(g *qqBotFakeGateway) bool { return len(g.logins) >= 2 && g.active == 1 })
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gap := gateway.loginTimes[1].Sub(gateway.loginTimes[0]); gap < hold {
+		t.Fatalf("control logged in %s after the online login, want at least %s", gap, hold)
 	}
 }
 
