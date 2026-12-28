@@ -721,6 +721,35 @@ test("outgoing automatic calls cannot be added or rerun from the browser", async
   await expect(page.getByRole("button", { name: /dial|outgoing call|auto hang up/i })).toHaveCount(0);
 });
 
+test("schedules a cellular data task with an HTTPS address", async ({ page }) => {
+  await page.route("**/api/devices", (route) => route.fulfill({
+    json: { data: { devices: [{ id: "dev1", name: "Modem", modem: { iccid: "8901234567890123456" } }] } },
+  }));
+  await page.route("**/api/devices/dev1/esim", (route) => route.fulfill({ json: { data: { profiles: [] } } }));
+  let created: Record<string, unknown> | undefined;
+  await page.route("**/api/automatic-tasks", (route) => {
+    if (route.request().method() === "POST") created = route.request().postDataJSON();
+    return route.fulfill({ json: { data: { tasks: [] } } });
+  });
+
+  await signIn(page, "/automatic-tasks");
+  await page.getByRole("button", { name: "Add Task" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").first().fill("Keep SIM alive");
+  await dialog.getByRole("button", { name: "Send Message", exact: true }).click();
+  await page.getByRole("button", { name: "Use cellular data" }).click();
+  const address = dialog.locator('input[type="url"]');
+  await address.fill("http://example.com/");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Enter an address that starts with https://")).toBeVisible();
+  expect(created).toBeUndefined();
+  await address.fill("https://example.com/");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => created).toMatchObject({
+    task_type: "cellular_data", environment: "cellular", payload: { url: "https://example.com/" },
+  });
+});
+
 test("refreshes visible call records silently without interrupting older records or audio", async ({ page }) => {
   await page.clock.install();
   const shared = {

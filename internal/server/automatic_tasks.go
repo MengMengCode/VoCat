@@ -28,6 +28,13 @@ type automaticTaskPayload struct {
 	Phone           string `json:"phone,omitempty"`
 	Message         string `json:"message,omitempty"`
 	DurationSeconds int    `json:"duration_seconds,omitempty"`
+	URL             string `json:"url,omitempty"`
+}
+
+// automaticTaskUsesData reports whether a task needs a live cellular data
+// connection rather than registration alone.
+func automaticTaskUsesData(taskType string) bool {
+	return taskType == "public_ip" || taskType == "cellular_data"
 }
 
 type automaticTaskExecutionError struct {
@@ -269,6 +276,9 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	case "public_ip":
 		progress("蜂窝数据已连接，正在查询漫游公网 IP")
 		output, err = s.executeAutomaticPublicIP(ctx, config, task.ProfileICCID)
+	case "cellular_data":
+		progress("蜂窝数据已连接，正在通过模块网卡访问指定地址")
+		output, err = s.executeAutomaticCellularData(ctx, config, payload)
 	default:
 		return "", fmt.Errorf("unsupported automatic task type %q", task.TaskType)
 	}
@@ -466,8 +476,8 @@ func (s *Server) prepareAutomaticTaskEnvironment(ctx context.Context, config *st
 	iccid := strings.TrimSpace(task.ProfileICCID)
 	if task.Environment == "vowifi" {
 		progress("正在准备 VoWiFi 执行环境")
-		if task.TaskType == "public_ip" {
-			return errors.New("public IP tasks cannot run over VoWiFi")
+		if automaticTaskUsesData(task.TaskType) {
+			return errors.New("cellular data tasks cannot run over VoWiFi")
 		}
 		desiredData := config.NetworkEnabled && !config.VoWiFiEnabled
 		dataRuntime := s.cellularDataRuntime()
@@ -526,7 +536,7 @@ func (s *Server) prepareAutomaticTaskEnvironment(ctx context.Context, config *st
 	}
 	progress("正在开启蜂窝无线并启用自动选网")
 	config.VoWiFiEnabled = false
-	config.NetworkEnabled = task.TaskType == "public_ip"
+	config.NetworkEnabled = automaticTaskUsesData(task.TaskType)
 	if err := s.store.UpsertDevice(ctx, *config); err != nil {
 		return err
 	}
@@ -544,7 +554,7 @@ func (s *Server) prepareAutomaticTaskEnvironment(ctx context.Context, config *st
 	if err := s.store.UpsertCardPolicy(ctx, policy); err != nil {
 		return err
 	}
-	if task.TaskType != "public_ip" {
+	if !automaticTaskUsesData(task.TaskType) {
 		if _, err := s.applyCellularData(ctx, config.ID, physicalID, s.cardNetworkRequest(ctx, physicalID, *config, policy, false)); err != nil {
 			if task.TaskType == "cellular_attach" {
 				return fmt.Errorf("stop cellular data before registration: %w", err)
@@ -562,10 +572,10 @@ func (s *Server) prepareAutomaticTaskEnvironment(ctx context.Context, config *st
 		return fmt.Errorf("re-register cellular network: %w", err)
 	}
 	progress("正在搜索并注册蜂窝网络（漫游注册可能需要数分钟）")
-	if err := s.waitAutomaticCellular(ctx, physicalID, task.TaskType == "public_ip"); err != nil {
+	if err := s.waitAutomaticCellular(ctx, physicalID, automaticTaskUsesData(task.TaskType)); err != nil {
 		return err
 	}
-	if task.TaskType == "public_ip" {
+	if automaticTaskUsesData(task.TaskType) {
 		progress("已注册蜂窝网络，正在建立数据连接")
 		if _, err := s.applyCellularData(ctx, config.ID, physicalID, s.cardNetworkRequest(ctx, physicalID, *config, policy, true)); err != nil {
 			return fmt.Errorf("start roaming data: %w", err)
@@ -681,6 +691,27 @@ func (s *Server) executeAutomaticPublicIP(ctx context.Context, config store.Devi
 	}
 	s.savePublicIP(config.ID, iccid, info)
 	return strings.TrimSpace(fmt.Sprintf("公网 IP %s · %s %s", info.IP, info.CountryCode, info.Region)), nil
+}
+
+func (s *Server) executeAutomaticCellularData(ctx context.Context, config store.Device, payload automaticTaskPayload) (string, error) {
+	// Prefer the interface the modem owns right now: the saved name can be stale
+	// after USB re-enumeration, and binding to it could select another link.
+	networkInterface := strings.TrimSpace(config.Interface)
+	if entry, _, present := s.physicalForConfig(config); present {
+		networkInterface = firstNonEmpty(strings.TrimSpace(entry.Candidate.NetworkInterface), networkInterface)
+	}
+	if networkInterface == "" {
+		return "", errors.New("device has no cellular network interface")
+	}
+	fetch := s.cellularFetch
+	if fetch == nil {
+		fetch = exportproxy.FetchURL
+	}
+	result, err := fetch(ctx, networkInterface, payload.URL)
+	if err != nil {
+		return "", fmt.Errorf("use cellular data through %s: %w", networkInterface, err)
+	}
+	return fmt.Sprintf("已通过蜂窝网卡 %s 访问 %s · HTTP %d · 响应正文 %.1f KB", networkInterface, result.Host, result.StatusCode, float64(result.BodyBytes)/1024), nil
 }
 
 func (s *Server) restoreAutomaticTaskEnvironment(physicalID string, snapshot automaticTaskEnvironmentSnapshot) error {
@@ -1014,7 +1045,7 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 	if request.Environment != "vowifi" && request.Environment != "cellular" {
 		return store.AutomaticTask{}, errors.New("environment must be vowifi or cellular")
 	}
-	if request.TaskType != "sms" && request.TaskType != "public_ip" && request.TaskType != "cellular_attach" {
+	if request.TaskType != "sms" && request.TaskType != "public_ip" && request.TaskType != "cellular_attach" && request.TaskType != "cellular_data" {
 		return store.AutomaticTask{}, errors.New("unsupported task type")
 	}
 	if request.TaskType == "public_ip" && request.Environment != "cellular" {
@@ -1036,6 +1067,13 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 		if blocked, reason := device.BlockedSMSDestination(request.Payload.Phone); blocked {
 			return store.AutomaticTask{}, errors.New(reason)
 		}
+	}
+	if request.TaskType == "cellular_data" {
+		target, err := exportproxy.ValidateFetchURL(request.Payload.URL)
+		if err != nil {
+			return store.AutomaticTask{}, err
+		}
+		request.Payload = automaticTaskPayload{URL: target.String()}
 	}
 	request.Timezone = strings.TrimSpace(request.Timezone)
 	if request.Timezone == "" {
@@ -1075,6 +1113,9 @@ func validateAutomaticTaskAvailability(available bool, taskType, environment str
 	}
 	if taskType == "cellular_attach" && environment != "cellular" {
 		return errors.New("cellular registration tasks must use cellular direct mode")
+	}
+	if taskType == "cellular_data" && environment != "cellular" {
+		return errors.New("cellular data tasks must use cellular direct mode")
 	}
 	if !available && taskType == "public_ip" {
 		return errors.New("unsupported task type or environment")

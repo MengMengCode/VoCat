@@ -29,12 +29,18 @@ import {
   selectAutomaticTaskProfileOption,
 } from "../lib/automaticTaskProfiles";
 
-type TaskType = "sms" | "public_ip" | "cellular_attach";
+type TaskType = "sms" | "public_ip" | "cellular_attach" | "cellular_data";
 type TaskEnvironment = "vowifi" | "cellular";
+
+const DEFAULT_DATA_URL = "https://www.cloudflare.com/";
+
+// Every task type except SMS needs the modem's own cellular radio.
+const requiresCellular = (taskType: TaskType) => taskType !== "sms";
 
 interface AutomaticTaskPayload {
   phone?: string;
   message?: string;
+  url?: string;
 }
 
 interface AutomaticTask {
@@ -89,6 +95,7 @@ interface TaskForm {
   revertProfile: boolean;
   phone: string;
   message: string;
+  url: string;
 }
 
 interface ProfileOption {
@@ -126,6 +133,7 @@ function emptyForm(deviceId = ""): TaskForm {
     revertProfile: true,
     phone: "",
     message: "",
+    url: DEFAULT_DATA_URL,
   };
 }
 
@@ -300,9 +308,10 @@ export default function AutomaticTasksPage() {
       revertProfile: task.revertProfile ?? true,
       phone: task.payload?.phone || "",
       message: task.payload?.message || "",
+      url: task.payload?.url || DEFAULT_DATA_URL,
     } : emptyForm(deviceId);
 	if (selectedDevice?.deviceType === "usb_sim_reader") {
-	  next = { ...next, taskType: (next.taskType === "public_ip" || next.taskType === "cellular_attach") ? "sms" : next.taskType, environment: "vowifi" };
+	  next = { ...next, taskType: requiresCellular(next.taskType) ? "sms" : next.taskType, environment: "vowifi" };
 	}
 	if (!advancedTasksAvailable && next.taskType === "public_ip") {
 	  next = { ...next, taskType: "sms" };
@@ -317,7 +326,7 @@ export default function AutomaticTasksPage() {
 	const reader = selectedDevice?.deviceType === "usb_sim_reader";
     setForm((current) => ({
 	  ...current, deviceId, profileIccid: "", profileAid: "",
-	  taskType: reader && (current.taskType === "public_ip" || current.taskType === "cellular_attach") ? "sms" : current.taskType,
+	  taskType: reader && requiresCellular(current.taskType) ? "sms" : current.taskType,
 	  environment: reader ? "vowifi" : current.environment,
 	}));
     void loadProfiles(deviceId, "", currentDeviceICCID(selectedDevice));
@@ -329,12 +338,12 @@ export default function AutomaticTasksPage() {
   }
 
   function chooseTaskType(taskType: TaskType) {
-    if (deviceByID.get(form.deviceId)?.deviceType === "usb_sim_reader" && taskType === "cellular_attach") return;
-	if ((!advancedTasksAvailable || deviceByID.get(form.deviceId)?.deviceType === "usb_sim_reader") && taskType === "public_ip") return;
+    if (deviceByID.get(form.deviceId)?.deviceType === "usb_sim_reader" && requiresCellular(taskType)) return;
+	if (!advancedTasksAvailable && taskType === "public_ip") return;
     setForm((current) => ({
       ...current,
       taskType,
-      environment: (taskType === "public_ip" || taskType === "cellular_attach") ? "cellular" : current.environment,
+      environment: requiresCellular(taskType) ? "cellular" : current.environment,
     }));
   }
 
@@ -342,12 +351,13 @@ export default function AutomaticTasksPage() {
     if (!form.name.trim()) return message.warning(t("请输入任务名称"));
     if (!form.deviceId) return message.warning(t("请选择设备"));
     if (!form.profileIccid) return message.warning(t("请选择 SIM 卡或 eSIM Profile"));
-	if (deviceByID.get(form.deviceId)?.deviceType === "usb_sim_reader" && (form.environment !== "vowifi" || form.taskType === "public_ip" || form.taskType === "cellular_attach")) {
+	if (deviceByID.get(form.deviceId)?.deviceType === "usb_sim_reader" && (form.environment !== "vowifi" || requiresCellular(form.taskType))) {
 	  return message.warning(t("USB SIM 读卡器仅支持 VoWiFi 短信任务"));
 	}
 	if (!advancedTasksAvailable && form.taskType === "public_ip") return;
     if (form.taskType === "sms" && !form.phone.trim()) return message.warning(t("请输入号码"));
     if (form.taskType === "sms" && !form.message.trim()) return message.warning(t("请输入短信内容"));
+    if (form.taskType === "cellular_data" && !/^https:\/\/[^/]/i.test(form.url.trim())) return message.warning(t("请输入以 https:// 开头的访问地址"));
     setSaving(true);
     try {
       const body = {
@@ -368,7 +378,7 @@ export default function AutomaticTasksPage() {
         payload: form.taskType === "sms" ? {
           phone: form.phone,
           message: form.message,
-        } : {},
+        } : form.taskType === "cellular_data" ? { url: form.url.trim() } : {},
       };
       await api(form.id ? `/automatic-tasks/${form.id}` : "/automatic-tasks", {
         method: form.id ? "PUT" : "POST",
@@ -425,12 +435,15 @@ export default function AutomaticTasksPage() {
     }
   }
 
-  const taskTypeLabel = (value: AutomaticTask["taskType"]) => ({ sms: t("发送短信"), call: t("旧外呼任务"), public_ip: t("获取漫游公网 IP"), cellular_attach: t("仅注册蜂窝网络") })[value];
+  const taskTypeLabel = (value: AutomaticTask["taskType"]) => ({ sms: t("发送短信"), call: t("旧外呼任务"), public_ip: t("获取漫游公网 IP"), cellular_attach: t("仅注册蜂窝网络"), cellular_data: t("使用蜂窝数据") })[value];
   const environmentLabel = (value: TaskEnvironment) => value === "vowifi" ? "VoWiFi" : t("基站直连");
 	const selectedTaskDeviceIsReader = deviceByID.get(form.deviceId)?.deviceType === "usb_sim_reader";
 	const taskTypeOptions = [
 	  { value: "sms", label: t("发送短信") },
-	  ...(!selectedTaskDeviceIsReader ? [{ value: "cellular_attach", label: t("仅注册蜂窝网络") }] : []),
+	  ...(!selectedTaskDeviceIsReader ? [
+	    { value: "cellular_attach", label: t("仅注册蜂窝网络") },
+	    { value: "cellular_data", label: t("使用蜂窝数据") },
+	  ] : []),
 	  ...(advancedTasksAvailable && !selectedTaskDeviceIsReader ? [{ value: "public_ip", label: t("开启漫游流量并获取一次公网 IP") }] : []),
 	];
 	const environmentOptions = selectedTaskDeviceIsReader
@@ -442,8 +455,8 @@ export default function AutomaticTasksPage() {
       <PageHeader
         title={t("自动任务")}
 		subtitle={advancedTasksAvailable
-		  ? t("按周期使用指定 SIM 卡或切换到指定 eSIM Profile，并在设备队列中执行短信、蜂窝注册或漫游公网 IP 任务")
-		  : t("按周期使用指定 SIM 卡或切换到指定 eSIM Profile，并在设备队列中执行短信或蜂窝注册任务")}
+		  ? t("按周期使用指定 SIM 卡或切换到指定 eSIM Profile，并在设备队列中执行短信、蜂窝注册、蜂窝数据或漫游公网 IP 任务")
+		  : t("按周期使用指定 SIM 卡或切换到指定 eSIM Profile，并在设备队列中执行短信、蜂窝注册或蜂窝数据任务")}
         actions={<Button variant="primary" icon={<AddRegular />} onClick={() => edit()} disabled={!devices.length}>{t("添加任务")}</Button>}
       />
 
@@ -600,7 +613,7 @@ export default function AutomaticTasksPage() {
           <div><label className={fieldLabel}>{t("设备")}</label><Select value={form.deviceId} onChange={chooseDevice} options={devices.map((device) => ({ value: device.id, label: `${device.name || device.id} (${device.id})` }))} /></div>
           <div><label className={fieldLabel}>{t("SIM / Profile")}</label><Select value={form.profileIccid} onChange={chooseProfile} disabled={profileLoading || !form.deviceId} placeholder={profileLoading ? t("读取 Profile 中...") : t("请选择 SIM / Profile")} options={profiles.map((profile) => ({ value: profile.iccid, label: profile.label }))} /></div>
           <div><label className={fieldLabel}>{t("任务类型")}</label><Select value={form.taskType} onChange={(value) => chooseTaskType(value as TaskType)} options={taskTypeOptions} /></div>
-          <div><label className={fieldLabel}>{t("执行环境")}</label><Select value={form.environment} onChange={(value) => setForm({ ...form, environment: value as TaskEnvironment })} disabled={form.taskType === "public_ip" || form.taskType === "cellular_attach" || selectedTaskDeviceIsReader} options={environmentOptions} /></div>
+          <div><label className={fieldLabel}>{t("执行环境")}</label><Select value={form.environment} onChange={(value) => setForm({ ...form, environment: value as TaskEnvironment })} disabled={requiresCellular(form.taskType) || selectedTaskDeviceIsReader} options={environmentOptions} /></div>
 		  {selectedTaskDeviceIsReader ? <div className="md:col-span-2 rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-700 dark:border-sky-500/20 dark:bg-sky-500/10 dark:text-sky-300">{t("USB SIM 读卡器仅支持 VoWiFi 短信任务")}</div> : null}
 
           {form.taskType === "sms" ? <div><label className={fieldLabel}>{t("号码")}</label><Input value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} placeholder="+447700900123" /></div> : null}
@@ -608,6 +621,8 @@ export default function AutomaticTasksPage() {
 		  {advancedTasksAvailable && form.taskType === "public_ip" ? <div className="md:col-span-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">{t("该任务固定使用基站直连和自动选网；执行时会开启漫游数据，并通过模块接口访问 ipinfo.io。")}</div> : null}
 
           {form.taskType === "cellular_attach" ? <div className="md:col-span-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">{t("固定使用基站直连和自动选网，关闭数据连接后等待注册成功；结束后恢复原卡策略，原策略可能重新开启数据连接。")}</div> : null}
+          {form.taskType === "cellular_data" ? <div className="md:col-span-2"><label className={fieldLabel}>{t("访问地址（HTTPS）")}</label><Input type="url" value={form.url} maxLength={2048} onChange={(event) => setForm({ ...form, url: event.target.value })} placeholder={DEFAULT_DATA_URL} /></div> : null}
+          {form.taskType === "cellular_data" ? <div className="md:col-span-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">{t("固定使用基站直连和自动选网。执行时会开启蜂窝数据（可能产生漫游费用），只通过模块网卡访问该地址，最多读取 1 MB；结束后恢复原卡策略。")}</div> : null}
 
           <div><label className={fieldLabel}>{t("首次执行日期")}</label><Input type="date" value={form.startDate} onChange={(event) => setForm({ ...form, startDate: event.target.value })} /></div>
           <div><label className={fieldLabel}>{t("执行时间")}</label><Input type="time" value={form.runTime} onChange={(event) => setForm({ ...form, runTime: event.target.value })} /></div>

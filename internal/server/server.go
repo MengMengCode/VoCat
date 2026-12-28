@@ -98,6 +98,7 @@ type Server struct {
 	publicIPs           map[string]cachedPublicIP
 	lookupPublicIP      func(context.Context, string) (exportproxy.PublicIPInfo, error)
 	automaticTasks      *automaticTaskScheduler
+	cellularFetch       func(context.Context, string, string) (exportproxy.FetchResult, error)
 	smsSyncMu           sync.Mutex
 	smsOtpRetentionMu   sync.Mutex // Serializes OTP policy changes with reads and pruning.
 	// qqBotBindMu 保护 qqBotBind：当前或最近一次 QQ 机器人接收方绑定。
